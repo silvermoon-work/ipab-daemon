@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Barrier,
     thread,
 };
@@ -592,9 +592,8 @@ fn t_cmt_01_ordered_conditions_cas_and_atomic_failure() {
 #[derive(Debug, PartialEq, Eq)]
 struct Equivalence {
     steps: Vec<Step>,
-    heads: Vec<Option<Cid>>,
-    bytes: Vec<Option<Vec<u8>>>,
-    survivors: Vec<bool>,
+    pinned_survivors: BTreeSet<Cid>,
+    final_state: Snapshot,
     transitions: Vec<(usize, u8, Cid)>,
 }
 
@@ -612,8 +611,58 @@ enum Observation {
 #[derive(Debug, PartialEq, Eq)]
 struct Step {
     observation: Observation,
-    heads: Vec<Option<Cid>>,
-    survivors: Vec<bool>,
+    snapshot: Snapshot,
+}
+
+type BlockBytes = BTreeMap<Cid, Vec<u8>>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    roots: Vec<Option<(Cid, BlockBytes)>>,
+    pins: Vec<BlockBytes>,
+    indexed: BTreeSet<Cid>,
+}
+
+fn snapshot(store: &ContentStore, root_ids: &[RootId], pins: &[Captured]) -> Snapshot {
+    // Read through the validator and immutable block files, not capture(),
+    // which would refresh the current GC generation while observing it.
+    let state = store.inner.lock().unwrap();
+    let blocks = |root: &Cid| {
+        state
+            .verify(&store.inner.blocks_dir, root, None)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|cid| {
+                let bytes = store.inner.read(&cid).unwrap();
+                (cid, bytes)
+            })
+            .collect()
+    };
+    let roots = root_ids
+        .iter()
+        .map(|&id| match state.root(id) {
+            Ok(row) => {
+                let reachable = blocks(&row.head_cid);
+                Some((row.head_cid, reachable))
+            }
+            Err(StoreError::NotFound(MissingTarget::Root(missing))) if missing == id => None,
+            Err(error) => panic!("unexpected root observation error: {error}"),
+        })
+        .collect();
+    let pins = pins.iter().map(|pin| blocks(pin.cid())).collect();
+    let indexed: BTreeSet<_> = state.blocks.keys().cloned().collect();
+    assert!(state.blocks.values().all(|block| !block.deleting));
+    let disk = std::fs::read_dir(&store.inner.blocks_dir)
+        .unwrap()
+        .map(|entry| Cid::parse(entry.unwrap().file_name().to_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(indexed, disk);
+    Snapshot {
+        roots,
+        pins,
+        indexed,
+    }
 }
 
 fn observe(result: Result<Observation, StoreError>) -> Observation {
@@ -652,24 +701,25 @@ fn permutation_trace(order: &[usize], labels: &[usize], actions: &[(usize, u8)])
         .enumerate()
         .map(|(logical, name)| (ids[name], logical))
         .collect();
+    let root_ids: Vec<_> = labels.iter().map(|label| ids[label]).collect();
     let mut steps = Vec::new();
-    let cids: Vec<_> = (0..3).map(|i| store.put_raw_block(&[i]).unwrap()).collect();
+    let cids: Vec<_> = (0..3)
+        .map(|i| {
+            use crate::unixfs::file::{build_file_parent_node, FileChildMeta};
+            let data = [i];
+            let raw = crate::blockstore::compute_cid(crate::blockstore::CODEC_RAW, &data);
+            let (file, bytes, _) = build_file_parent_node(&[FileChildMeta {
+                cid: raw.clone(),
+                logical_size: 1,
+                tsize: 1,
+            }])
+            .unwrap();
+            let archive =
+                super::codecs::archive(&file, &[(file.clone(), bytes), (raw, data.to_vec())]);
+            store.import_car(archive.as_slice()).unwrap().root_cid
+        })
+        .collect();
     let mut pins = Vec::new();
-    let heads = || {
-        labels
-            .iter()
-            .map(|label| match store.get_root(ids[label]) {
-                Ok(row) => Some(row.head_cid),
-                Err(StoreError::NotFound(MissingTarget::Root(_))) => None,
-                Err(error) => panic!("unexpected property failure: {error}"),
-            })
-            .collect()
-    };
-    let eligibility = || {
-        cids.iter()
-            .map(|cid| present(&store, cid))
-            .collect::<Vec<_>>()
-    };
     for (step, &(logical, op)) in actions.iter().enumerate() {
         clock.at(step as u64, step as i64);
         let id = ids[&labels[logical]];
@@ -678,7 +728,7 @@ fn permutation_trace(order: &[usize], labels: &[usize], actions: &[(usize, u8)])
                 .commit(CommitRequest {
                     root_id: id,
                     expected_head_cid: None,
-                    changes: &[set("/file", &cids[op as usize])],
+                    changes: &[set("/nested/file", &cids[op as usize])],
                 })
                 .map(|outcome| Observation::Head(outcome.head_cid().clone(), outcome.changed())),
             3 => store.delete_root(id).map(|_| Observation::Deleted),
@@ -703,26 +753,30 @@ fn permutation_trace(order: &[usize], labels: &[usize], actions: &[(usize, u8)])
         };
         steps.push(Step {
             observation: observe(result),
-            heads: heads(),
-            survivors: eligibility(),
+            snapshot: snapshot(&store, &root_ids, &pins),
         });
     }
     clock.at(actions.len() as u64 + 5, actions.len() as i64 + 5);
     sweep(&store);
     sweep(&store);
-    let mut survivors = eligibility();
+    let before = snapshot(&store, &root_ids, &pins);
+    let retained_by_roots = || {
+        before
+            .roots
+            .iter()
+            .flatten()
+            .flat_map(|(_, blocks)| blocks.keys().cloned())
+    };
+    assert_eq!(
+        before.indexed,
+        retained_by_roots()
+            .chain(before.pins.iter().flat_map(|blocks| blocks.keys().cloned()))
+            .collect()
+    );
     drop(pins);
     sweep(&store);
-    survivors.extend(eligibility());
-    let bytes = labels
-        .iter()
-        .map(|label| {
-            store
-                .capture(&root_target(ids[label], "/file"))
-                .ok()
-                .map(|file| file.read_file_bounded(1).unwrap())
-        })
-        .collect();
+    let final_state = snapshot(&store, &root_ids, &[]);
+    assert_eq!(final_state.indexed, retained_by_roots().collect());
     let mut transitions = vec![];
     for (sequence, (_, token, event)) in rx.try_iter().enumerate() {
         assert_eq!(token, EventToken(sequence as u64 + 1));
@@ -744,9 +798,8 @@ fn permutation_trace(order: &[usize], labels: &[usize], actions: &[(usize, u8)])
     transitions.sort_by_key(|&(id, _, _)| id);
     Equivalence {
         steps,
-        heads: heads(),
-        bytes,
-        survivors,
+        pinned_survivors: before.indexed,
+        final_state,
         transitions,
     }
 }

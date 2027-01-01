@@ -7,7 +7,7 @@ use std::{
 };
 
 use ipab_core_types::{Cid, RootId};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -111,6 +111,8 @@ pub(crate) struct State {
     pub(crate) cycle: Option<Cycle>,
     pub(crate) epoch: u64,
     pub(crate) failed: bool,
+    #[cfg(test)]
+    pub(crate) barrier_calls: Option<Vec<HashSet<Cid>>>,
     windows: HashMap<(Window, Cid), u64>,
     expirations: BTreeSet<(u64, Window, Cid)>,
     verified: HashSet<Cid>,
@@ -204,6 +206,48 @@ fn open_lock(dir: &Path) -> Result<File, StoreError> {
     }
 }
 
+fn open_index(dir: &Path, blocks_dir: &Path) -> Result<Connection, StoreError> {
+    let path = dir.join("store.sqlite3");
+    let exists = check_internal(&path, false)?;
+    let mut sidecar_exists = false;
+    for name in [
+        "store.sqlite3-journal",
+        "store.sqlite3-wal",
+        "store.sqlite3-shm",
+    ] {
+        sidecar_exists |= check_internal(&dir.join(name), false)?;
+    }
+    let can_initialize = || -> Result<bool, StoreError> {
+        let first = fs::read_dir(blocks_dir)
+            .and_then(|mut entries| entries.next().transpose())
+            .map_err(|e| path_io(blocks_dir, e))?;
+        Ok(!sidecar_exists && first.is_none())
+    };
+    let unavailable =
+        || failure("missing or uninitialized SQLite index alongside existing store data");
+    let empty = !exists || fs::metadata(&path).map_err(|e| path_io(&path, e))?.len() == 0;
+    if empty && !can_initialize()? {
+        return Err(unavailable());
+    }
+    let mut conn = if exists {
+        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else {
+        Connection::open(&path)?
+    };
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;")?;
+    match conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? {
+        0 if can_initialize()? => {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.commit()?;
+        }
+        0 => return Err(unavailable()),
+        1 => {}
+        version => return Err(failure(format!("unsupported schema version {version}"))),
+    }
+    Ok(conn)
+}
+
 impl ContentStore {
     pub fn open(mut config: StoreConfig) -> Result<Self, StoreError> {
         fs::create_dir_all(&config.data_dir).map_err(|e| path_io(&config.data_dir, e))?;
@@ -218,25 +262,7 @@ impl ContentStore {
             fs::create_dir(&blocks_dir).map_err(|e| path_io(&blocks_dir, e))?;
             sync_directory(&config.data_dir)?;
         }
-        for name in [
-            "store.sqlite3",
-            "store.sqlite3-journal",
-            "store.sqlite3-wal",
-            "store.sqlite3-shm",
-        ] {
-            check_internal(&config.data_dir.join(name), false)?;
-        }
-        let mut conn = Connection::open(config.data_dir.join("store.sqlite3"))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;")?;
-        match conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? {
-            0 => {
-                let tx = conn.transaction()?;
-                tx.execute_batch(SCHEMA)?;
-                tx.commit()?;
-            }
-            1 => {}
-            version => return Err(failure(format!("unsupported schema version {version}"))),
-        }
+        let conn = open_index(&config.data_dir, &blocks_dir)?;
         let mut state = State {
             conn,
             blocks: HashMap::new(),
@@ -244,6 +270,8 @@ impl ContentStore {
             cycle: None,
             epoch: 0,
             failed: false,
+            #[cfg(test)]
+            barrier_calls: None,
             windows: HashMap::new(),
             expirations: BTreeSet::new(),
             verified: HashSet::new(),
@@ -661,6 +689,10 @@ impl State {
 
     pub(crate) fn barrier(&mut self, cids: &HashSet<Cid>) {
         if let Some(cycle) = self.cycle {
+            #[cfg(test)]
+            if let Some(calls) = &mut self.barrier_calls {
+                calls.push(cids.clone());
+            }
             for cid in cids {
                 self.blocks
                     .get_mut(cid)
@@ -690,19 +722,34 @@ impl State {
         }
     }
 
-    pub(crate) fn expire_windows(&mut self, now: u64) -> Result<(), StoreError> {
-        while let Some((mono, kind, cid)) = self.expirations.first().cloned() {
-            if mono > now {
-                break;
-            }
-            self.conn.execute(
+    pub(crate) fn expire_windows(&mut self, now: u64, limit: usize) -> Result<usize, StoreError> {
+        let expired = self
+            .expirations
+            .iter()
+            .take_while(|(mono, _, _)| *mono <= now)
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        for (_, kind, cid) in &expired {
+            tx.execute(
                 "DELETE FROM windows WHERE kind=?1 AND cid=?2",
-                params![kind as usize, cid.as_str()],
+                params![*kind as usize, cid.as_str()],
             )?;
+        }
+        if let Err(error) = tx.commit() {
+            self.failed = true;
+            return Err(error.into());
+        }
+        let count = expired.len();
+        for (_, kind, cid) in expired {
             self.expirations.pop_first();
             self.windows.remove(&(kind, cid));
         }
-        Ok(())
+        Ok(count)
     }
 
     pub(crate) fn live(&self, cid: &Cid, now: u64, epoch: u64) -> bool {
@@ -710,6 +757,11 @@ impl State {
         block.refs != 0
             || block.until.iter().any(|deadline| now < *deadline)
             || block.barrier == epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barrier_epoch(&self, cid: &Cid) -> u64 {
+        self.blocks[cid].barrier
     }
 
     pub(crate) fn root(&self, root_id: RootId) -> Result<RootRecord, StoreError> {

@@ -180,6 +180,279 @@ fn t_gc_02_generation_never_wraps() {
     ));
 }
 
+fn window_count(store: &ContentStore) -> usize {
+    store
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query_row("SELECT count(*) FROM windows", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn mr13_zero_roots_recover_live_staging_then_clamp_or_expire_at_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::default());
+    let open = |ttl| ContentStore::open(config(dir.path(), &clock, ttl, 0)).unwrap();
+    clock.at(800, 100);
+    let store = open(30);
+    let bytes = vec![17; CHUNK_SIZE + 2];
+    let cid = store.upload_file(bytes.as_slice()).unwrap().cid;
+    drop(store);
+
+    // UTC has gone backwards and the monotonic epoch has reset.
+    clock.at(5, 50);
+    let store = open(20);
+    assert!(store.list_roots().unwrap().is_empty());
+    assert_eq!(window_count(&store), 1);
+    assert_eq!(
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query_row("SELECT until_utc_ms FROM windows", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        70
+    );
+    clock.at(24, 69);
+    assert_eq!(sweep(&store), 0);
+    assert_eq!(
+        capture(&store, &cid)
+            .read_file_bounded(bytes.len())
+            .unwrap(),
+        bytes
+    );
+    drop(store);
+
+    // A forward jump takes the durable window past its deadline at open.
+    clock.at(0, 1000);
+    let store = open(20);
+    assert!(store.list_roots().unwrap().is_empty());
+    assert_eq!(window_count(&store), 0);
+    assert!(present(&store, &cid));
+    drop(store);
+    clock.at(0, 50);
+    let store = open(20);
+    assert_eq!(window_count(&store), 0);
+    assert!(sweep(&store) >= bytes.len() as u64);
+    assert!(!present(&store, &cid));
+}
+
+#[test]
+fn t_gc_01_window_retirement_is_bounded_and_restart_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::default());
+    let open = || ContentStore::open(config(dir.path(), &clock, 10, 0)).unwrap();
+    let store = open();
+    let cids: Vec<_> = (0..96u8)
+        .map(|i| store.put_raw_block(&[i]).unwrap())
+        .collect();
+    assert_eq!(window_count(&store), cids.len());
+    let opts = GcOptions {
+        max_candidates: NonZeroUsize::MIN,
+        max_deletions: NonZeroUsize::MIN,
+    };
+    // Runtime sees expiry but restart under a rolled-back UTC would see live rows.
+    clock.at(10, -100);
+    for remaining in ((cids.len() - 4)..cids.len()).rev() {
+        let report = store.run_gc(opts).unwrap();
+        assert_eq!(
+            (report.examined, report.deleted, report.cycle_complete),
+            (0, 0, false)
+        );
+        assert_eq!(window_count(&store), remaining);
+    }
+    assert!(cids.iter().all(|cid| present(&store, cid)));
+    drop(store);
+    clock.at(0, -100);
+    let store = open();
+    let recovered = window_count(&store);
+    assert_eq!(recovered, cids.len() - 4);
+    assert_eq!(sweep(&store), 4);
+    assert_eq!(
+        cids.iter().filter(|cid| present(&store, cid)).count(),
+        recovered
+    );
+    clock.at(10, -101);
+    let mut deleted = 0;
+    let mut calls = 0;
+    loop {
+        let before = window_count(&store);
+        let report = store.run_gc(opts).unwrap();
+        let retired = before - window_count(&store);
+        assert!(report.examined + retired <= 1 && report.deleted <= 1);
+        deleted += report.deleted;
+        calls += 1;
+        assert!(calls <= 2 * recovered + 1);
+        if report.cycle_complete {
+            break;
+        }
+    }
+    assert_eq!(deleted, recovered);
+    assert_eq!(window_count(&store), 0);
+    assert!(cids.iter().all(|cid| !present(&store, cid)));
+    drop(store);
+    assert_eq!(window_count(&open()), 0);
+}
+
+#[test]
+fn t_rec_01_missing_or_empty_index_never_discards_existing_blocks() {
+    for empty_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ContentStore::open(StoreConfig::new(dir.path().into()));
+        let store = open().unwrap();
+        let cid = store.put_raw_block(b"preserve this head").unwrap();
+        let root = store.create_root(Some(&cid)).unwrap().0;
+        let file = store.inner.blocks_dir.join(cid.as_str());
+        drop(store);
+        let db = dir.path().join("store.sqlite3");
+        let backup = dir.path().join("index-backup");
+        fs::rename(&db, &backup).unwrap();
+        if empty_file {
+            fs::write(&db, []).unwrap();
+        }
+        assert!(matches!(open(), Err(StoreError::StorageFailure(_))));
+        assert_eq!(fs::read(&file).unwrap(), b"preserve this head");
+        if empty_file {
+            assert_eq!(fs::metadata(&db).unwrap().len(), 0);
+            fs::remove_file(&db).unwrap();
+        } else {
+            assert!(!db.exists());
+        }
+        fs::rename(&backup, db).unwrap();
+        let store = open().unwrap();
+        assert_eq!(store.get_root(root.root_id).unwrap(), root);
+        assert_eq!(
+            capture(&store, &cid).read_file_bounded(64).unwrap(),
+            b"preserve this head"
+        );
+    }
+}
+
+#[test]
+fn mr09_each_root_publication_marks_its_closure_before_any_followup() {
+    for operation in [
+        "create-empty",
+        "create-cid",
+        "set",
+        "copy",
+        "move",
+        "mkdir",
+        "delete",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(config(dir.path(), &Arc::default(), 0, 0)).unwrap();
+        let root = store.create_root(None).unwrap().0;
+        let file = store
+            .upload_file(vec![1; CHUNK_SIZE + 2].as_slice())
+            .unwrap()
+            .cid;
+        let base = apply(&store, root.root_id, &[set("/nested/file", &file)]);
+        let marked = apply(
+            &store,
+            root.root_id,
+            &[Change::Mkdir {
+                path: path("/marker"),
+            }],
+        );
+        if operation != "delete" {
+            apply(&store, root.root_id, &[set("/", base.head_cid())]);
+        }
+        let (latch, ready, go) = pause();
+        *store.inner.faults.gc.lock().unwrap() = Some(latch);
+        let blocks = thread::scope(|s| {
+            let gc = s.spawn(|| sweep(&store));
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            let epoch = {
+                let mut state = store.inner.lock().unwrap();
+                state.barrier_calls = Some(Vec::new());
+                state.epoch
+            };
+            let record = match operation {
+                "create-empty" => store.create_root(None).unwrap().0,
+                "create-cid" => store.create_root(Some(marked.head_cid())).unwrap().0,
+                op => {
+                    let change = match op {
+                        "set" => set("/added", marked.head_cid()),
+                        "copy" => Change::Copy {
+                            from: path("/nested"),
+                            to: path("/other"),
+                            condition: WriteCondition::MustNotExist,
+                        },
+                        "move" => Change::Move {
+                            from: path("/nested"),
+                            to: path("/other"),
+                            condition: WriteCondition::MustNotExist,
+                        },
+                        "mkdir" => Change::Mkdir {
+                            path: path("/marker"),
+                        },
+                        "delete" => Change::Delete {
+                            path: path("/marker"),
+                            ignore_missing: false,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let result = apply(&store, root.root_id, &[change]);
+                    assert!(result.changed(), "{operation}");
+                    store.get_root(root.root_id).unwrap()
+                }
+            };
+            let blocks = {
+                let mut state = store.inner.lock().unwrap();
+                let closure = state
+                    .verify(&store.inner.blocks_dir, &record.head_cid, None)
+                    .unwrap()
+                    .0;
+                if operation == "create-empty" {
+                    assert_eq!(record.head_cid, root.head_cid);
+                    assert_eq!(closure.len(), 1);
+                } else {
+                    assert!(closure.contains(&file) && closure.len() >= 5);
+                }
+                for cid in &closure {
+                    assert_eq!(
+                        state.barrier_epoch(cid),
+                        epoch,
+                        "{operation} did not mark {cid}"
+                    );
+                }
+                let calls = state.barrier_calls.take().unwrap();
+                // The final HEAD has its own full barrier call, not merely the
+                // union of source reuse and old-HEAD grace side effects.
+                let publishing_call = usize::from(operation == "set");
+                assert_eq!(calls.get(publishing_call), Some(&closure), "{operation}");
+                closure
+            };
+            // Remove root protection without delete_root's own barrier.
+            let roots = store.list_roots().unwrap();
+            {
+                let mut state = store.inner.lock().unwrap();
+                assert_eq!(
+                    state.conn.execute("DELETE FROM roots", []).unwrap(),
+                    roots.len()
+                );
+                for root in roots {
+                    let closure = state.closure(&[root.head_cid], false).unwrap();
+                    state.release(&closure);
+                }
+            }
+            go.send(true).unwrap();
+            gc.join().unwrap();
+            blocks
+        });
+        assert!(blocks.iter().all(|cid| present(&store, cid)), "{operation}");
+        sweep(&store);
+        assert!(
+            blocks.iter().all(|cid| !present(&store, cid)),
+            "{operation}"
+        );
+    }
+}
+
 #[test]
 fn mr09_historical_heads_and_empty_directory_are_republished_during_sweep() {
     let dir = tempfile::tempdir().unwrap();

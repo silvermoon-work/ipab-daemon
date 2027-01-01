@@ -38,6 +38,7 @@ impl ContentStore {
         #[cfg(test)]
         self.inner.faults.gc_started();
         let mut report = GcReport::default();
+        let mut budget = opts.max_candidates.get();
         loop {
             let mut state = self.inner.lock()?;
             let Some(cycle) = state.cycle.filter(|cycle| cycle.epoch == epoch) else {
@@ -57,9 +58,7 @@ impl ContentStore {
                 report.cycle_complete = true;
                 return Ok(report);
             };
-            if report.examined == opts.max_candidates.get()
-                || report.deleted == opts.max_deletions.get()
-            {
+            if budget == 0 || report.deleted == opts.max_deletions.get() {
                 return Ok(report);
             }
             let cid = Cid::parse(&text)
@@ -67,8 +66,13 @@ impl ContentStore {
             let now = self.inner.config.clock.now_monotonic_millis();
             if !state.live(&cid, now, epoch) {
                 // Retire expired UTC rows before any block in their closures can
-                // disappear, even if the wall clock subsequently moves back.
-                state.expire_windows(now)?;
+                // disappear after a wall-clock rollback. Charge retirement to
+                // the batch and recheck this candidate after releasing the gate.
+                let expired = state.expire_windows(now, budget)?;
+                if expired != 0 {
+                    budget -= expired;
+                    continue;
+                }
                 if !state.blocks[&cid].deleting {
                     if let Err(e) = state
                         .conn
@@ -86,6 +90,7 @@ impl ContentStore {
                 report.reclaimed_bytes += state.reclaim(&self.inner.blocks_dir, &cid)?;
                 report.deleted += 1;
             }
+            budget -= 1;
             report.examined += 1;
             state.cycle.as_mut().unwrap().cursor = seq;
         }

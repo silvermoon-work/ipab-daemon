@@ -204,6 +204,7 @@ pub struct CarExportMeta {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcOptions {
+    /// Shared budget for examined blocks and retired protection-window rows.
     pub max_candidates: NonZeroUsize,
     pub max_deletions: NonZeroUsize,
 }
@@ -219,6 +220,7 @@ impl Default for GcOptions {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
+    /// Block candidates examined; metadata-only progress may leave this zero.
     pub examined: usize,
     pub deleted: usize,
     pub reclaimed_bytes: u64,
