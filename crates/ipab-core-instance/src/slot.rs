@@ -3,6 +3,19 @@ use crate::{
     process::{self, ManagedTree},
     CancellationToken, CommandSpec, InstanceError, InstanceInfo, StdioConfig,
 };
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    InputClosed,
+    AllClosed,
+    TreeReaped,
+    WorkerJoined,
+    WorkspaceDeleted,
+    GuardReleased,
+    ExitDelivered,
+    Removed,
+}
 use ipab_core_types::{ExitReason, InstanceId, InstanceState, StartupError};
 use std::{
     path::PathBuf,
@@ -42,6 +55,8 @@ pub(crate) struct Slot {
 }
 
 pub(crate) struct State {
+    #[cfg(test)]
+    pub(crate) trace: Vec<Step>,
     pub(crate) phase: Phase,
     pub(crate) info: InstanceInfo,
     pub(crate) ports: Ports,
@@ -75,6 +90,8 @@ impl Slot {
             stdio,
             cancellation: cancellation.clone(),
             state: Mutex::new(State {
+                #[cfg(test)]
+                trace: Vec::new(),
                 phase: Phase::Preparing,
                 pending_states: [Some(info.clone()), None, None],
                 info,
@@ -144,8 +161,12 @@ impl State {
             .is_some_and(|until| self.phase == Phase::Stopping && now >= until)
         {
             self.force(None, wakes);
-        } else if matches!(self.finish, Some(Finish::Drain(until)) if now >= until) {
+        } else if matches!(self.finish, Some(Finish::Drain(until)) if now >= until)
+            && !self.ports.outputs_closed()
+        {
             self.ports.close_all(wakes);
+            #[cfg(test)]
+            self.trace.push(Step::AllClosed);
         }
     }
 
@@ -174,6 +195,8 @@ impl State {
             }
         });
         self.ports.close_all(wakes);
+        #[cfg(test)]
+        self.trace.push(Step::AllClosed);
         self.kill_tree();
     }
 
@@ -224,12 +247,23 @@ impl State {
             || matches!(self.finish, Some(Finish::AwaitingReceipt))
     }
 
+    pub(crate) fn keep_launch_worker(&self) -> bool {
+        self.awaits_launch()
+            || (self.phase == Phase::Stopping
+                && self
+                    .launch_until
+                    .is_some_and(|until| Instant::now() < until))
+    }
+
     pub(crate) fn launch_result(
         &mut self,
         slot: &Arc<Slot>,
         result: Result<SpawnReceipt, ExitReason>,
         wakes: &mut Wakes,
     ) {
+        if !self.awaits_launch() {
+            return;
+        }
         self.observe(wakes);
         if !self.awaits_launch() {
             return;
@@ -281,6 +315,8 @@ impl State {
                     self.phase = Phase::Terminating;
                     self.finish = Some(finish);
                     self.ports.close_input(wakes);
+                    #[cfg(test)]
+                    self.trace.push(Step::InputClosed);
                     self.ports.pause_outputs();
                 }
                 Ok(false) => {}
@@ -308,6 +344,8 @@ impl State {
                         });
                     }
                     self.tree = None;
+                    #[cfg(test)]
+                    self.trace.push(Step::TreeReaped);
                 }
                 Ok(None) => return,
                 Err(error) => {
@@ -335,7 +373,7 @@ impl State {
             Instant::now() + Duration::from_secs(60 * 60)
         };
         for deadline in [
-            self.launch_until.filter(|_| self.awaits_launch()),
+            self.launch_until.filter(|_| self.keep_launch_worker()),
             self.stop_until.filter(|_| self.phase == Phase::Stopping),
             match self.finish {
                 Some(Finish::Drain(until)) if !self.ports.outputs_closed() => Some(until),
@@ -365,6 +403,14 @@ impl State {
     pub(crate) fn kill_requested(&self) -> bool {
         self.tree.as_ref().is_some_and(ManagedTree::kill_requested)
     }
+
+    #[cfg(test)]
+    pub(crate) fn drain_deadline(&self) -> Option<Instant> {
+        match self.finish {
+            Some(Finish::Drain(until)) => Some(until),
+            _ => None,
+        }
+    }
 }
 
 /// An opaque acknowledgement, not ownership of a process or its I/O.
@@ -373,6 +419,17 @@ pub struct SpawnReceipt {
     instance_id: InstanceId,
     generation: u64,
     slot: Weak<Slot>,
+}
+
+#[cfg(test)]
+impl SpawnReceipt {
+    pub(crate) fn matching(slot: &Arc<Slot>) -> Self {
+        Self {
+            instance_id: slot.id,
+            generation: slot.generation,
+            slot: Arc::downgrade(slot),
+        }
+    }
 }
 
 /// A single-use, revocable ability to start a managed process.

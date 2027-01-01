@@ -2,8 +2,7 @@ use crate::{
     materialize::{self, Workspace},
     slot::{Phase, Slot},
     BundleSource, ClosureGuard, InstanceConfig, InstanceError, InstanceEventSink, InstanceInfo,
-    InstanceIo, LaunchContext, ProcessSpawner, RuntimeAdapter, SpawnReceipt, StartSpec,
-    StartedInstance,
+    InstanceIo, LaunchContext, ProcessSpawner, RuntimeAdapter, StartSpec, StartedInstance,
 };
 use ipab_core_types::{ExitReason, InstanceId, InstanceState, StartupError, Time};
 use std::{
@@ -12,10 +11,15 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
+use std::{
+    future::{poll_fn, Future},
+    panic::{catch_unwind, AssertUnwindSafe},
+    task::Poll,
+};
 use tokio::{
     runtime::Handle,
     sync::{watch, Semaphore},
-    task::{JoinError, JoinHandle},
+    task::JoinHandle,
     time::Instant,
 };
 
@@ -427,16 +431,35 @@ fn dispatch_states(inner: &Inner, slot: &Slot) {
     }
 }
 
-fn launch_exit(
-    result: Result<Result<SpawnReceipt, crate::LaunchError>, JoinError>,
-) -> Result<SpawnReceipt, ExitReason> {
-    result
-        .map_err(|error| {
-            ExitReason::LaunchFailed(StartupError::LaunchRejected(format!(
-                "adapter task failed: {error}"
-            )))
-        })?
-        .map_err(ExitReason::from)
+async fn launch_adapter(adapter: &dyn RuntimeAdapter, ctx: LaunchContext, slot: &Arc<Slot>) {
+    if !slot.with(|s, wakes| {
+        s.expire(wakes);
+        s.phase == Phase::Spawnable
+    }) {
+        return;
+    }
+    let mut launch = std::pin::pin!(async { adapter.launch(ctx, ProcessSpawner::new(slot)).await });
+    let result = poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| launch.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(ExitReason::from)),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string payload");
+                Poll::Ready(Err(ExitReason::LaunchFailed(StartupError::LaunchRejected(
+                    format!("adapter panicked: {message}"),
+                ))))
+            }
+        },
+    )
+    .await;
+    // Commit the verdict in the same poll that observes completion, not when the
+    // supervisor eventually joins this worker. An escaped spawner shares this lock.
+    slot.with(|s, wakes| s.launch_result(slot, result, wakes));
+    slot.changed.notify_one();
 }
 
 async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
@@ -446,17 +469,10 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
         Ok(ctx) => {
             let until = Instant::now() + inner.config.timeouts.launch_timeout;
             if slot.with(|s, wakes| s.make_spawnable(ctx.workspace_dir.clone(), until, wakes)) {
-                let spawner = ProcessSpawner::new(&slot);
                 let adapter = inner.runtime.clone();
                 let launch_slot = slot.clone();
                 Some(tokio::spawn(async move {
-                    if !launch_slot.with(|s, wakes| {
-                        s.expire(wakes);
-                        s.phase == Phase::Spawnable
-                    }) {
-                        return Err(crate::LaunchError::Cancelled);
-                    }
-                    adapter.launch(ctx, spawner).await
+                    launch_adapter(adapter.as_ref(), ctx, &launch_slot).await
                 }))
             } else {
                 None
@@ -473,7 +489,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
     loop {
         let (finished, awaiting, next) = slot.with(|s, wakes| {
             s.observe(wakes);
-            (s.finished(), s.awaits_launch(), s.next_wake())
+            (s.finished(), s.keep_launch_worker(), s.next_wake())
         });
         dispatch_states(&inner, &slot);
         if !awaiting {
@@ -487,7 +503,13 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
         tokio::select! {
             result = async { launch.as_mut().expect("active launch").await }, if launch.is_some() => {
                 launch = None;
-                slot.with(|s, wakes| s.launch_result(&slot, launch_exit(result), wakes));
+                if let Err(error) = result {
+                    if !error.is_cancelled() {
+                        slot.with(|s, wakes| s.launch_result(&slot, Err(ExitReason::LaunchFailed(
+                            StartupError::LaunchRejected(format!("launch worker failed: {error}"))
+                        )), wakes));
+                    }
+                }
             },
             _ = slot.changed.notified() => {},
             _ = tokio::time::sleep_until(next) => {},
@@ -496,6 +518,8 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
     if let Some(worker) = launch {
         let _ = worker.await;
     }
+    #[cfg(test)]
+    slot.with(|s, _| s.trace.push(crate::slot::Step::WorkerJoined));
     if let Some(workspace) = resources.workspace.take() {
         loop {
             let dir = workspace.clone();
@@ -506,6 +530,8 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        #[cfg(test)]
+        slot.with(|s, _| s.trace.push(crate::slot::Step::WorkspaceDeleted));
     }
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         drop(resources.guard.take())
@@ -514,6 +540,8 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>, spec: StartSpec) {
     {
         eprintln!("ipab-core-instance: closure guard panicked during release");
     }
+    #[cfg(test)]
+    slot.with(|s, _| s.trace.push(crate::slot::Step::GuardReleased));
     deliver_exit(&inner, &slot);
 }
 
@@ -524,18 +552,24 @@ fn deliver_exit(inner: &Inner, slot: &Slot) {
     });
     dispatch_states(inner, slot);
     inner.events.on_exit(slot.id, reason);
+    #[cfg(test)]
+    slot.with(|s, _| s.trace.push(crate::slot::Step::ExitDelivered));
     inner.remove(slot);
+    #[cfg(test)]
+    slot.with(|s, _| s.trace.push(crate::slot::Step::Removed));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slot::Step;
     use crate::{
-        BoxFuture, CancellationToken, CommandSpec, LaunchError, PreparedBundle, StdioConfig,
-        StreamMode,
+        BoxFuture, CancellationToken, CommandSpec, LaunchError, PreparedBundle, SpawnReceipt,
+        StdioConfig, StreamMode,
     };
     use ipab_core_types::Cid;
     use tokio::sync::mpsc;
+    type TestEvents = mpsc::UnboundedReceiver<Result<InstanceState, ExitReason>>;
 
     const NULL_STDIO: StdioConfig = StdioConfig {
         stdin: StreamMode::Null,
@@ -543,6 +577,20 @@ mod tests {
         stderr: StreamMode::Null,
     };
     struct Unused;
+    type TestLaunch = BoxFuture<'static, Result<SpawnReceipt, LaunchError>>;
+    struct Adapter<F>(F);
+    impl<F> RuntimeAdapter for Adapter<F>
+    where
+        F: Fn(LaunchContext, ProcessSpawner) -> TestLaunch + Send + Sync,
+    {
+        fn launch<'a>(
+            &'a self,
+            ctx: LaunchContext,
+            spawner: ProcessSpawner,
+        ) -> BoxFuture<'a, Result<SpawnReceipt, LaunchError>> {
+            (self.0)(ctx, spawner)
+        }
+    }
     impl BundleSource for Unused {
         fn prepare_bundle<'a>(
             &'a self,
@@ -580,6 +628,314 @@ mod tests {
         }
     }
 
+    fn context() -> LaunchContext {
+        let workspace_dir = std::env::temp_dir();
+        LaunchContext {
+            instance_id: info().instance_id,
+            app_cid: info().app_cid,
+            workspace_dir: workspace_dir.clone(),
+            entry_path: workspace_dir.join("entry"),
+            app_args: Vec::new(),
+            manifest: manifest(),
+        }
+    }
+
+    fn manifest() -> crate::Manifest {
+        crate::Manifest {
+            entry: crate::BundleRelativePath::parse("entry").unwrap(),
+            r#type: crate::BundleRelativePath::parse("type").unwrap(),
+            title: None,
+            description: None,
+            preview: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_launch_revokes_escaped_spawner_before_supervisor_join() {
+        for fault in 0..4 {
+            let ctx = context();
+            let slot = Arc::new(Slot::new(
+                info(),
+                1,
+                Handle::current(),
+                NULL_STDIO,
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(1),
+            ));
+            assert!(slot.with(|s, w| s.make_spawnable(
+                ctx.workspace_dir.clone(),
+                Instant::now() + Duration::from_secs(5),
+                w
+            )));
+            let (send, mut escaped) = mpsc::unbounded_channel();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let other = Arc::new(Slot::new(
+                info(),
+                1,
+                Handle::current(),
+                NULL_STDIO,
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(1),
+            ));
+            let other = Mutex::new(Some(SpawnReceipt::matching(&other)));
+            let adapter = Adapter(move |_: LaunchContext, s: ProcessSpawner| -> TestLaunch {
+                send.send(s).unwrap();
+                match fault {
+                    0 => {
+                        Box::pin(async { Err(LaunchError::SpawnFailed("adapter failure".into())) })
+                    }
+                    1 => panic!("launch panicked during invocation"),
+                    2 => Box::pin(async { panic!("launch panicked during poll") }),
+                    _ => {
+                        let foreign = other.lock().unwrap().take().unwrap();
+                        Box::pin(async { Ok(foreign) })
+                    }
+                }
+            });
+            let worker_slot = slot.clone();
+            let worker = tokio::spawn(async move {
+                launch_adapter(&adapter, ctx, &worker_slot).await;
+                done.send(()).unwrap();
+            });
+            let spawner = escaped.recv().await.unwrap();
+            finished.await.unwrap();
+            // No supervisor is polling or joining the launch worker here.
+            assert!(matches!(
+                spawner.spawn(fixture_command(true)),
+                Err(InstanceError::Cancelled)
+            ));
+            assert!(
+                slot.with(|s, _| s.phase == Phase::Revoked && s.finished() && !s.kill_requested())
+            );
+            let (manager, mut events) =
+                test_manager(Arc::new(Unused), Arc::new(Unused), context().workspace_dir);
+            manager
+                .inner
+                .admission
+                .lock()
+                .unwrap()
+                .slots
+                .insert(slot.id, slot.clone());
+            worker.await.unwrap();
+            deliver_exit(&manager.inner, &slot);
+            assert_eq!(events.try_recv().unwrap(), Ok(InstanceState::Starting));
+            let expected = match fault {
+                0 => StartupError::SpawnFailed("adapter failure".into()),
+                1 => StartupError::LaunchRejected(
+                    "adapter panicked: launch panicked during invocation".into(),
+                ),
+                2 => StartupError::LaunchRejected(
+                    "adapter panicked: launch panicked during poll".into(),
+                ),
+                _ => StartupError::LaunchRejected("mismatched spawn receipt".into()),
+            };
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Err(ExitReason::LaunchFailed(expected))
+            );
+            assert!(events.try_recv().is_err());
+            assert!(manager.list().is_empty());
+        }
+    }
+
+    fn fixture_command(park: bool) -> CommandSpec {
+        CommandSpec {
+            program: std::env::current_exe().unwrap(),
+            args: vec!["--exact".into(), "manager::tests::parked_fixture".into()],
+            extra_env: [("IPAB_TEST_PARK".into(), if park { "1" } else { "0" }.into())].into(),
+        }
+    }
+
+    fn test_manager(
+        source: Arc<dyn BundleSource>,
+        runtime: Arc<dyn RuntimeAdapter>,
+        root: std::path::PathBuf,
+    ) -> (InstanceManager, TestEvents) {
+        let (tx, events) = mpsc::unbounded_channel();
+        let manager = InstanceManager::new(
+            InstanceConfig {
+                workspace_root: root,
+                max_active_instances: 1,
+                materialization: crate::MaterializationLimits {
+                    max_bundle_total_bytes: 1,
+                    max_bundle_file_bytes: 1,
+                    max_bundle_entries: 1,
+                    max_bundle_depth: 1,
+                    max_concurrent_materializations: 1,
+                },
+                timeouts: Default::default(),
+            },
+            source,
+            runtime,
+            Arc::new(Sink(tx)),
+        )
+        .unwrap();
+        (manager, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_deadline_and_teardown_order() {
+        use tokio::io::AsyncWriteExt;
+        struct Seed;
+        impl BundleSource for Seed {
+            fn prepare_bundle<'a>(
+                &'a self,
+                _: &'a Cid,
+                _: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<PreparedBundle, InstanceError>> {
+                Box::pin(async {
+                    Ok(PreparedBundle {
+                        manifest: manifest(),
+                        entries: Box::new(std::iter::once(Ok(crate::BundleEntry {
+                            relative_path: manifest().entry,
+                            kind: crate::BundleEntryKind::File {
+                                declared_size_bytes: 0,
+                                reader: Box::new(std::io::empty()),
+                            },
+                        }))),
+                        closure_guard: Box::new(()),
+                    })
+                })
+            }
+        }
+        for mode in 0..3 {
+            let short = mode == 0;
+            let natural = mode != 2;
+            let (ready, mut spawned) = mpsc::unbounded_channel();
+            let (confirm, gate) = tokio::sync::oneshot::channel();
+            let mut confirm = Some(confirm);
+            let gate = Mutex::new(Some(gate));
+            let adapter = Adapter(move |_: LaunchContext, s: ProcessSpawner| -> TestLaunch {
+                let gate = gate.lock().unwrap().take().unwrap();
+                let ready = ready.clone();
+                Box::pin(async move {
+                    let mut command = fixture_command(!natural);
+                    if mode == 1 {
+                        command
+                            .extra_env
+                            .insert("IPAB_TEST_PARK".into(), "2".into());
+                    }
+                    let receipt = s.spawn(command).unwrap();
+                    ready.send(()).unwrap();
+                    gate.await.unwrap();
+                    Ok(receipt)
+                })
+            });
+            let (manager, mut events) =
+                test_manager(Arc::new(Seed), Arc::new(adapter), context().workspace_dir);
+            let id = info().instance_id;
+            let stdio = StdioConfig {
+                stdin: StreamMode::Piped,
+                stdout: StreamMode::Piped,
+                stderr: StreamMode::Piped,
+            };
+            let mut streams = manager
+                .start(
+                    id,
+                    StartSpec {
+                        app_cid: info().app_cid,
+                        app_args: vec![],
+                        stdio,
+                    },
+                )
+                .unwrap()
+                .io;
+            let slot = manager.slot(id).unwrap();
+            // Keep the paused clock from auto-advancing while a real child starts or exits.
+            let no_autoadvance = tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+            spawned.recv().await.unwrap();
+            assert_eq!(events.try_recv().unwrap(), Ok(InstanceState::Starting));
+            if natural {
+                if !short {
+                    confirm.take().unwrap().send(()).unwrap();
+                    assert_eq!(events.recv().await.unwrap(), Ok(InstanceState::Running));
+                    streams
+                        .stdin
+                        .as_mut()
+                        .unwrap()
+                        .write_all(b"!")
+                        .await
+                        .unwrap();
+                }
+                let before = Instant::now();
+                let wall_deadline = StdInstant::now() + Duration::from_secs(5);
+                while slot.with(|s, _| s.trace.last().copied()) != Some(Step::TreeReaped) {
+                    assert!(StdInstant::now() < wall_deadline, "leader did not exit");
+                    slot.with(|s, w| s.observe(w));
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(slot.with(|s, _| s.ports.os_ends()), 2);
+                if short {
+                    confirm.take().unwrap().send(()).unwrap();
+                }
+                let deadline = loop {
+                    if let Some(deadline) = slot.with(|s, _| s.drain_deadline()) {
+                        break deadline;
+                    }
+                    assert!(StdInstant::now() < wall_deadline, "drain never authorized");
+                    tokio::task::yield_now().await;
+                };
+                assert_eq!(deadline, before + Duration::from_secs(1));
+                tokio::time::advance(Duration::from_millis(999)).await;
+                assert_eq!(slot.with(|s, _| s.ports.os_ends()), 2);
+                assert!(events.try_recv().is_err());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                // An extra scheduler tick allows the timer driver to deliver its ready timer.
+                tokio::time::advance(Duration::from_millis(1)).await;
+            } else {
+                manager.kill(id).await.unwrap();
+                assert_eq!(slot.with(|s, _| s.ports.os_ends()), 0);
+                no_autoadvance.abort();
+            }
+            let until = StdInstant::now() + Duration::from_secs(5);
+            let result = loop {
+                match events.try_recv() {
+                    Ok(event) => break event,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        assert!(
+                            StdInstant::now() < until,
+                            "exit did not follow the deadline"
+                        );
+                        if !natural {
+                            tokio::time::advance(Duration::from_millis(10)).await;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("event channel: {error}"),
+                }
+            };
+            if natural {
+                assert_eq!(result, Err(ExitReason::Code(0)));
+            } else {
+                assert_eq!(result, Err(ExitReason::Cancelled));
+            }
+            no_autoadvance.abort();
+            while slot.with(|s, _| s.trace.last().copied()) != Some(Step::Removed) {
+                tokio::task::yield_now().await;
+            }
+            let mut expected = if natural {
+                vec![Step::InputClosed, Step::TreeReaped, Step::AllClosed]
+            } else {
+                vec![Step::AllClosed, Step::TreeReaped]
+            };
+            expected.extend([
+                Step::WorkerJoined,
+                Step::WorkspaceDeleted,
+                Step::GuardReleased,
+                Step::ExitDelivered,
+                Step::Removed,
+            ]);
+            assert_eq!(slot.with(|s, _| s.trace.clone()), expected);
+            assert_eq!(slot.with(|s, _| s.ports.os_ends()), 0);
+            drop(streams);
+            assert!(manager.list().is_empty());
+            assert!(events.try_recv().is_err());
+        }
+    }
     #[tokio::test]
     async fn full_state_mailbox_cannot_displace_terminal_event() {
         let (tx, mut events) = mpsc::unbounded_channel();
@@ -686,6 +1042,13 @@ mod tests {
                 s.stop(first, w);
                 s.stop(second, w);
                 assert_eq!(s.phase, Phase::Stopping);
+                assert!(s.keep_launch_worker());
+                if !reverse {
+                    s.launch_result(&slot, Ok(SpawnReceipt::matching(&slot)), w);
+                    assert_eq!(s.phase, Phase::Stopping);
+                    assert_eq!(s.ports.os_ends(), 0);
+                    assert!(s.pending_states[1].is_none());
+                }
             });
             tokio::time::advance(Duration::from_millis(39)).await;
             slot.with(|s, w| {
@@ -712,15 +1075,41 @@ mod tests {
             }) {
                 tokio::task::yield_now().await;
             }
+            slot.with(|s, w| {
+                s.phase = Phase::Exited;
+                let prior = s.exit.clone();
+                s.launch_result(&slot, Ok(SpawnReceipt::matching(&slot)), w);
+                assert_eq!(s.exit, prior);
+                assert_eq!(s.phase, Phase::Exited);
+                assert_eq!(s.ports.os_ends(), 0);
+            });
         }
+        let slot = Arc::new(Slot::new(
+            info(),
+            1,
+            Handle::current(),
+            NULL_STDIO,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
+        slot.with(|s, w| {
+            s.force(None, w);
+            s.launch_result(&slot, Ok(SpawnReceipt::matching(&slot)), w);
+            assert_eq!(s.phase, Phase::Revoked);
+            assert_eq!(s.exit, Some(ExitReason::Cancelled));
+            assert_eq!(s.ports.os_ends(), 0);
+            assert!(s.pending_states[1].is_none());
+        });
     }
 
     #[test]
     fn parked_fixture() {
-        if std::env::var_os("IPAB_TEST_PARK").is_some() {
-            loop {
+        match std::env::var("IPAB_TEST_PARK").as_deref() {
+            Ok("1") => loop {
                 std::thread::park();
-            }
+            },
+            Ok("2") => std::io::Read::read_exact(&mut std::io::stdin(), &mut [0]).unwrap(),
+            _ => {}
         }
     }
 }

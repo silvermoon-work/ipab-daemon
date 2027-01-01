@@ -48,6 +48,23 @@ fn fixture(mode: &str, args: Vec<OsString>) {
             );
             io::stderr().write_all(ERR).unwrap();
         }
+        "abandoned-output" => {
+            assert_eq!(
+                io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap(),
+                0
+            );
+            let check = |mut output: Box<dyn Write>| {
+                let error = output.write_all(&[0; 128 * 1024]).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            };
+            if args[0] == "stdout" {
+                check(Box::new(io::stdout().lock()));
+                io::stderr().write_all(ERR).unwrap();
+            } else {
+                check(Box::new(io::stderr().lock()));
+                io::stdout().write_all(OUT).unwrap();
+            }
+        }
         "gated-dual-output" | "short-dual-output" | "descendant" => {
             if mode == "gated-dual-output" {
                 io::stdin().read_exact(&mut [0]).unwrap();
@@ -60,6 +77,8 @@ fn fixture(mode: &str, args: Vec<OsString>) {
                     .unwrap();
                 // The live descendant has inherited both output handles at creation.
                 assert!(holder.try_wait().unwrap().is_none());
+                io::stderr().write_all(&holder.id().to_le_bytes()).unwrap();
+                io::stdin().read_exact(&mut [0]).unwrap();
             }
             io::stdout().write_all(OUT).unwrap();
             io::stderr().write_all(ERR).unwrap();
@@ -80,6 +99,13 @@ fn fixture(mode: &str, args: Vec<OsString>) {
         "ignore-sigterm" => {
             ignore_term();
             io::stderr().write_all(b"!").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        "ready-ignore" => {
+            ignore_term();
+            drop(fs::File::create(&args[0]).unwrap());
             loop {
                 std::thread::park();
             }
@@ -516,7 +542,10 @@ async fn binding() {
                 let get = once();
                 Box::pin(async move {
                     get.await.unwrap();
-                    spawn(spawner, command("wait-eof"))
+                    let mut cmd = command("abandoned-output");
+                    cmd.args
+                        .push(if shutdown { "stdout" } else { "stderr" }.into());
+                    spawn(spawner, cmd)
                 })
             }),
         );
@@ -540,14 +569,20 @@ async fn binding() {
             let mut bytes = Vec::new();
             stderr.read_to_end(&mut bytes).await.unwrap();
             assert_eq!(bytes, ERR);
+        } else {
+            let mut bytes = Vec::new();
+            io.stdout
+                .as_mut()
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .await
+                .unwrap();
+            assert_eq!(bytes, OUT);
         }
         starting(&mut rx, id).await;
         loop {
             if let Event::Exit(_, reason) = next(&mut rx).await {
-                // Dropped stderr may cause the fixture write to fail, but cannot hold it open.
-                if shutdown {
-                    assert_eq!(reason, ExitReason::Code(0));
-                }
+                assert_eq!(reason, ExitReason::Code(0));
                 break;
             }
         }
@@ -678,15 +713,85 @@ async fn natural_exit() {
     let (m, mut rx) = manager(config(&root), ordinary(), native("descendant"));
     let id = id(2);
     let mut io = m.start(id, spec(PIPES)).unwrap().io;
-    dual(&mut io, OUT).await;
     starting(&mut rx, id).await;
-    let mut event = next(&mut rx).await;
-    if event == Event::State(id, InstanceState::Running) {
-        event = next(&mut rx).await;
+    running(&mut rx, id).await;
+    let pid = io.stderr.as_mut().unwrap().read_u32_le().await.unwrap();
+    let holder = ProcessWitness::open(pid);
+    assert!(!holder.exited());
+    io.stdin.as_mut().unwrap().write_all(b"!").await.unwrap();
+    dual(&mut io, OUT).await;
+    assert_eq!(exit(&mut rx, id).await, ExitReason::Code(0));
+    let until = Instant::now() + Duration::from_secs(1);
+    while !holder.exited() {
+        assert!(
+            Instant::now() < until,
+            "descendant survived leader termination"
+        );
+        tokio::task::yield_now().await;
     }
-    assert_eq!(event, Event::Exit(id, ExitReason::Code(0)));
     gone(&m, id).await;
     assert!(root.empty());
+}
+
+#[cfg(windows)]
+struct ProcessWitness(std::os::windows::io::OwnedHandle);
+#[cfg(windows)]
+impl ProcessWitness {
+    fn open(pid: u32) -> Self {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // SAFETY: request a non-inheritable wait-only handle to the reported child PID.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!raw.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: OpenProcess transferred unique ownership of the valid handle.
+        Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) })
+    }
+    fn exited(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+        // SAFETY: wait on the retained handle; zero timeout makes this a nonblocking probe.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            other => panic!("unexpected process wait result {other}"),
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ProcessWitness(u32);
+#[cfg(unix)]
+impl ProcessWitness {
+    fn open(pid: u32) -> Self {
+        Self(pid)
+    }
+    fn exited(&self) -> bool {
+        // SAFETY: signal zero only queries the reported real child PID.
+        if unsafe { libc::kill(self.0 as libc::pid_t, 0) } != 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Non-child zombies are reaped by their adopter, not by the manager.
+            match fs::read_to_string(format!("/proc/{}/stat", self.0)) {
+                Ok(status) => {
+                    matches!(
+                        status.rsplit_once(") ").unwrap().1.as_bytes()[0],
+                        b'Z' | b'X'
+                    )
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Err(error) => panic!("descendant status: {error}"),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }
 
 async fn launch_faults() {
@@ -717,7 +822,7 @@ async fn launch_faults() {
         no_io(&mut io).await;
         gone(&m, id).await;
     }
-    for mode in 0..3 {
+    for mode in 0..6 {
         let (m, mut rx) = manager(
             config(&root),
             ordinary(),
@@ -728,11 +833,20 @@ async fn launch_faults() {
                         panic!("injected post-spawn panic");
                     }
                     let mut cmd = command("holder");
-                    if mode == 1 {
-                        cmd.program = ctx.workspace_dir.join("missing-executable");
-                    } else {
-                        cmd.extra_env
-                            .insert("ipab_kernel_endpoint".into(), "not allowed".into());
+                    match mode {
+                        1 => cmd.program = ctx.workspace_dir.join("missing-executable"),
+                        2 => {
+                            cmd.extra_env
+                                .insert("ipab_kernel_endpoint".into(), "not allowed".into());
+                        }
+                        3 => cmd.program = PathBuf::from("relative-executable"),
+                        4 => {
+                            cmd.extra_env.insert("INVALID=KEY".into(), "value".into());
+                        }
+                        _ => {
+                            cmd.extra_env
+                                .insert("VALID_KEY".into(), "nul\0value".into());
+                        }
                     }
                     spawn(s, cmd)
                 })
@@ -793,6 +907,8 @@ impl Drop for ObservedDrop {
 async fn late_receipts() {
     let root = Root::new();
     for (action, short) in (0..6).flat_map(|action| [(action, false), (action, true)]) {
+        let marker = root.0.join("stop-ready");
+        let marker_path = marker.clone();
         let (release, gate) = oneshot::channel::<()>();
         let (enter, mut spawned) = mpsc::unbounded_channel();
         let (cancelled, mut cancelled_rx) = mpsc::unbounded_channel();
@@ -814,12 +930,20 @@ async fn late_receipts() {
                 let gate = once();
                 let enter = enter.clone();
                 let tx = cancelled.clone();
+                let marker_path = marker_path.clone();
                 Box::pin(async move {
                     let witness = Witness(tx.clone());
-                    let receipt = spawn(
-                        s,
-                        command(if short { "short-dual-output" } else { "holder" }),
-                    )?;
+                    let mut cmd = command(if short {
+                        "short-dual-output"
+                    } else if action == 0 {
+                        "ready-ignore"
+                    } else {
+                        "holder"
+                    });
+                    if action == 0 && !short {
+                        cmd.args.push(marker_path.to_string_lossy().into_owned());
+                    }
+                    let receipt = spawn(s, cmd)?;
                     enter.send(()).unwrap();
                     let _ = gate.await;
                     tx.send("returned").unwrap();
@@ -835,41 +959,53 @@ async fn late_receipts() {
             }),
         );
         let id = id(1);
-        let mut io = m.start(id, spec(PIPES)).unwrap().io;
+        let InstanceIo {
+            stdin,
+            stdout,
+            stderr,
+        } = m.start(id, spec(PIPES)).unwrap().io;
+        let (mut stdin, mut stdout, mut stderr) =
+            (stdin.unwrap(), stdout.unwrap(), stderr.unwrap());
         spawned.recv().await.unwrap();
         starting(&mut rx, id).await;
         assert_eq!(m.list(), [m.inspect(id).unwrap()]);
         if short {
             assert_eq!(
-                io.stdin
-                    .as_mut()
-                    .unwrap()
-                    .write(b"!")
-                    .await
-                    .unwrap_err()
-                    .kind(),
+                stdin.write(b"!").await.unwrap_err().kind(),
                 io::ErrorKind::BrokenPipe
             );
         }
-        let mut out = [0];
-        let pending_read = pending(Box::pin(io.stdout.as_mut().unwrap().read(&mut out)).as_mut());
+        if action == 0 && !short {
+            while !marker.exists() {
+                tokio::task::yield_now().await;
+            }
+            fs::remove_file(&marker).unwrap();
+        }
+        let (mut out, mut err) = ([0], [0]);
+        let mut input = Box::pin(stdin.write(b"?"));
+        let mut output = Box::pin(stdout.read(&mut out));
+        let mut diagnostic = Box::pin(stderr.read(&mut err));
+        let write_wake = (!short).then(|| pending(input.as_mut()));
+        let read_wakes = [pending(output.as_mut()), pending(diagnostic.as_mut())];
+        let mut release = Some(release);
         match action {
             0 => m
-                .stop(id, Instant::now() + Duration::from_millis(50))
+                .stop(id, Instant::now() + Duration::from_millis(500))
                 .await
                 .unwrap(),
             1 => m.kill(id).await.unwrap(),
             2 => {}
             3 => m.shutdown_all().await,
-            _ => release.send(()).unwrap(),
+            _ => release.take().unwrap().send(()).unwrap(),
         }
         if action == 0 && !short {
             assert_eq!(
                 next(&mut rx).await,
                 Event::State(id, InstanceState::Stopping)
             );
+            release.take().unwrap().send(()).unwrap();
         }
-        if action < 4 {
+        if action < 4 && (action != 0 || short) {
             assert_eq!(cancelled_rx.recv().await.unwrap(), "dropped");
             // Drop proves the adapter was irreversibly cut off before it could return a late receipt.
         } else {
@@ -883,8 +1019,19 @@ async fn late_receipts() {
                 ExitReason::LaunchFailed(StartupError::LaunchTimeout)
             );
         }
-        assert!(pending_read.0.load(Ordering::SeqCst) > 0);
-        no_io(&mut io).await;
+        assert!(read_wakes
+            .iter()
+            .chain(write_wake.iter())
+            .all(|probe| probe.0.load(Ordering::SeqCst) > 0));
+        assert_eq!(input.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(output.await.unwrap(), 0);
+        assert_eq!(diagnostic.await.unwrap(), 0);
+        no_io(&mut InstanceIo {
+            stdin: Some(stdin),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        })
+        .await;
         gone(&m, id).await;
         assert!(root.empty());
     }
@@ -1134,12 +1281,34 @@ async fn prepare_queue() {
         })
     });
     let (m, mut rx) = manager(cfg, source, native("echo"));
-    let mut io = m.start(id(1), spec(PIPES)).unwrap().io;
+    let InstanceIo {
+        stdin,
+        stdout,
+        stderr,
+    } = m.start(id(1), spec(PIPES)).unwrap().io;
+    let (mut stdin, mut stdout, mut stderr) = (stdin.unwrap(), stdout.unwrap(), stderr.unwrap());
     let token = in_read.recv().await.unwrap();
     m.start(id(2), spec(NULL)).unwrap();
     starting(&mut rx, id(1)).await;
     starting(&mut rx, id(2)).await;
-    no_io(&mut io).await;
+    let (mut out, mut err) = ([0], [0]);
+    let mut write = Box::pin(stdin.write(b"?"));
+    let mut read_out = Box::pin(stdout.read(&mut out));
+    let mut read_err = Box::pin(stderr.read(&mut err));
+    let wakes = [
+        pending(write.as_mut()),
+        pending(read_out.as_mut()),
+        pending(read_err.as_mut()),
+    ];
+    while wakes
+        .iter()
+        .any(|probe| probe.0.load(Ordering::SeqCst) == 0)
+    {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(write.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(read_out.await.unwrap(), 0);
+    assert_eq!(read_err.await.unwrap(), 0);
     assert!(token.is_cancelled());
     assert_eq!(
         exit(&mut rx, id(2)).await,
@@ -1229,6 +1398,12 @@ async fn prepare_revocation_and_panics() {
 }
 
 async fn foreign_receipt() {
+    for short in [false, true] {
+        assert_foreign_receipt(short).await;
+    }
+}
+
+async fn assert_foreign_receipt(short: bool) {
     let a_root = Root::new();
     let b_root = Root::new();
     let id = id(1);
@@ -1246,13 +1421,20 @@ async fn foreign_receipt() {
         }),
     );
     let receive = one_shot(receive);
+    let (release, gate) = oneshot::channel();
+    let gate = one_shot(gate);
     let (b, mut be) = manager(
         config(&b_root),
         ordinary(),
         adapter(move |_, spawner| {
             let receive = receive();
+            let gate = gate();
             Box::pin(async move {
-                let _receipt = spawn(spawner, command("holder"))?;
+                let _receipt = spawn(
+                    spawner,
+                    command(if short { "short-dual-output" } else { "holder" }),
+                )?;
+                gate.await.unwrap();
                 Ok(receive.await.unwrap())
             })
         }),
@@ -1260,9 +1442,40 @@ async fn foreign_receipt() {
     a.start(id, spec(NULL)).unwrap();
     let mut io = b.start(id, spec(PIPES)).unwrap().io;
     starting(&mut be, id).await;
+    if short {
+        assert_eq!(
+            io.stdin
+                .as_mut()
+                .unwrap()
+                .write(b"!")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+    let InstanceIo {
+        stdin,
+        stdout,
+        stderr,
+    } = &mut io;
+    let (mut out, mut err) = ([0], [0]);
+    let mut write = Box::pin(stdin.as_mut().unwrap().write(b"?"));
+    let mut read_out = Box::pin(stdout.as_mut().unwrap().read(&mut out));
+    let mut read_err = Box::pin(stderr.as_mut().unwrap().read(&mut err));
+    let write_wake = (!short).then(|| pending(write.as_mut()));
+    let reads = [pending(read_out.as_mut()), pending(read_err.as_mut())];
+    release.send(()).unwrap();
     assert!(
         matches!(exit(&mut be, id).await, ExitReason::LaunchFailed(StartupError::LaunchRejected(message)) if message.contains("receipt"))
     );
+    assert!(reads
+        .iter()
+        .chain(write_wake.iter())
+        .all(|probe| probe.0.load(Ordering::SeqCst) > 0));
+    assert_eq!(write.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(read_out.await.unwrap(), 0);
+    assert_eq!(read_err.await.unwrap(), 0);
     no_io(&mut io).await;
     assert_eq!(a.inspect(id).unwrap().state, InstanceState::Starting);
     a.shutdown_all().await;
