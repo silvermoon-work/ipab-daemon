@@ -68,7 +68,9 @@ IPAB（InterPlanetary Artifact Bench）已跑过早期验证阶段，当前目�
 
 ## 3. L0 `core` 边界设计（纯库、零网络、零 Trust）
 
-> 详细 Rust Trait、类型与方法签名见 [L0 `core` 接口设计规范](./core-api.md)。
+> **L0 `core` 规范状态**：**已冻结（v0.1 Frozen，已通过架构 Sign-off）**。
+> 详细 Rust Trait、类型、并发不变量与验收门槛见 [L0 `core` 接口设计规范](./core/README.md)：
+> [ipab-core-types](./core/types.md) · [ipab-core-store](./core/store.md) · [ipab-core-instance](./core/instance.md) · [并发不变量与 L1 装配](./core/invariants.md) · [验收矩阵](./core/acceptance-matrix.md)（返回 [文档总索引](./README.md)）。
 
 L0 改名为 `core` 后，必须像 `silvermoon-core` 一样保持极致的纯粹与可嵌入性：**不监听端口、不启隐式后台线程、不感知 HTTP/IPC 线协议、不感知 Trust 策略、不认识高阶业务包**。`ipab-daemon` 作为全新项目，L0 所有接口与存储模型收敛为单一干净版本，不做历史元数据或旧 ABI 双轨向前兼容。
 
