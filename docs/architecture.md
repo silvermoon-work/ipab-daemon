@@ -20,7 +20,7 @@ IPAB（InterPlanetary Artifact Bench）已跑过早期验证阶段，当前目�
 3. **跨平台胶水繁重**：Node.js Host 为了实现 Windows ACL、命名管道身份校验和后台守护，不得不混用 `koffi`、PowerShell 脚本与 C# supervisor，而 Rust 侧原本就能原生干净解决。
 
 因此，`ipab-daemon` 确立新的顶层定位：
-- **L0 退化为纯 Rust 库层 `core`**：不再是独立进程，彻底剥离 Trust，只专注两件事——**内容寻址存储（Content）**与**受管进程执行（Session）**。
+- **L0 退化为纯 Rust 库层 `core`**：不再是独立进程，彻底剥离 Trust 与 HTTP/IPC 语义，只专注两件事——**内容寻址存储（Content）**与**受管运行实例（Instance）**（解除原 L0 `Session` 与上层交互语义的命名冲突）。
 - **L1 升级为 Rust Host 层**：与 `core` 编译进同一个单二进制 `ipabd`，独占 `core`，统一执掌 **Trust（含双信任链与高阶签名包）**、Workbench/Service/Activity 编排、本地控制面 IPC、回环 Web Host 与可选 mTLS Gateway。
 - **外围生态保持轻薄**：CLI、stdio MCP Server、App SDK、Web UI 与 Tray 保留在 TS/JS 生态，通过唯一的本地 IPC 协议与 `ipabd` 通信。
 
@@ -41,7 +41,8 @@ IPAB（InterPlanetary Artifact Bench）已跑过早期验证阶段，当前目�
 │  ┌────────────────────────── L1: Host 层 ─────────────────────────┐  │
 │  │ ipab-ipc          本地控制面路由、统一错误映射、SSE 事件分发        │  │
 │  │ ipab-host         Workbench(Shared+Private)/Service/Activity/  │  │
-│  │                   HandoffNote/TemporaryRoots/SignedBundle解壳  │  │
+│  │                   HandoffNote/TemporaryRoots/SignedBundle解壳/ │  │
+│  │                   App 协议驱动(NDJSON / MCP JSON-RPC 等)        │  │
 │  │ ipab-trust        物理隔离双链 Trust 权威 + TrustGate + 外部Root │  │
 │  │ ipab-web-host     按需回环 HTTP+SSE+CSP 沙箱（MCP Apps UI 桥）   │  │
 │  │ ipab-gateway      可选私有 mTLS 远端访问（rustls，默认关闭）      │  │
@@ -49,11 +50,13 @@ IPAB（InterPlanetary Artifact Bench）已跑过早期验证阶段，当前目�
 │  └───────────────────────────────┬────────────────────────────────┘  │
 │                                  │ 同进程 Rust 函数调用（零 IPC 开销）  │
 │  ┌────────────────────────── L0: Core 库层 ───────────────────────┐  │
-│  │ ipab-core-types   公共原语（Cid/Id/U64/Path/Manifest/Error）     │  │
-│  │ ipab-core-store   UnixFS v1 / CAR / Blockstore / Root CAS / GC │  │
-│  │                   .bundle.yaml 解析与 canonical DAG-CBOR TID    │  │
-│  │ ipab-core-session 受管进程树监督 / 只读物化 / NDJSON通道 / 日志   │  │
-│  │                   (零 Trust 依赖，仅保留原子准入钩子 Trait)       │  │
+│  │ ipab-core-types    纯领域原语（Cid/RootId/InstanceId/           │  │
+│  │                    ContentPath/Manifest/Error；原生 u64/usize） │  │
+│  │ ipab-core-store    对等多实例 ContentStore / UnixFS v1 / CAR / │  │
+│  │                    Root CAS / GC / .bundle.yaml 与 TID         │  │
+│  │ ipab-core-instance 受管实例生命周期 / 只读物化 / RuntimeAdapter │  │
+│  │                    + ProcessSpawner / 进程树监督 / 可撤销惰性绑定│  │
+│  │                    InstanceIo(stdin/stdout/stderr)              │  │
 │  └────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -65,24 +68,64 @@ IPAB（InterPlanetary Artifact Bench）已跑过早期验证阶段，当前目�
 
 ## 3. L0 `core` 边界设计（纯库、零网络、零 Trust）
 
-L0 改名为 `core` 后，必须像 `silvermoon-core` 一样保持极致的纯粹与可嵌入性：**不监听端口、不启线程守护、不感知 Trust 策略、不认识高阶业务包**。
+> 详细 Rust Trait、类型与方法签名见 [L0 `core` 接口设计规范](./core-api.md)。
 
-### 3.1 `ipab-core-store`（内容面）
-- **职责**：
-  - 严格校验的 `raw` + UnixFS v1 `dag-pb` 块库（支持多实例装配，**禁止全局单例**，以便 Host 同时挂载 Shared 与 Private 两棵独立内容树）；
-  - CARv1 流式导入导出、文件随机区间读、受保护暂存与可控 GC；
-  - 多可变根管理（`main` 永久根 + 带单调时钟租约的临时根 + 原子 CAS 提交）；
-  - 基础 `.bundle.yaml` 解析（五字段最小 Manifest 视图）与纯类型 canonical DAG-CBOR `TID` 派生。
+L0 改名为 `core` 后，必须像 `silvermoon-core` 一样保持极致的纯粹与可嵌入性：**不监听端口、不启隐式后台线程、不感知 HTTP/IPC 线协议、不感知 Trust 策略、不认识高阶业务包**。`ipab-daemon` 作为全新项目，L0 所有接口与存储模型收敛为单一干净版本，不做历史元数据或旧 ABI 双轨向前兼容。
+
+### 3.1 `ipab-core-types`（纯领域原语）
+- **职责**：提供 `Cid`、`RootId`、`InstanceId`、`Time`、`ContentPath`、`BundleRelativePath`、`Manifest`、`ByteRange` 等核心值类型与纯领域错误枚举（计数与字节大小原生使用 Rust `u64` / `usize`）。
+- **彻底去 HTTP / 去 Trust**：不包含任何 HTTP 状态码、Header、路由常量、线协议 Request/Response DTO（全部上移至 L1 `ipab-ipc`），也不包含 JWS/Roster/Decision 等 Trust 类型（全部归属 L1 `ipab-trust`）。
+
+### 3.2 `ipab-core-store`（内容面）
+- **Store 与 Root 双层对等不变量**：
+  - **`ContentStore` 层对等**：每个 `ContentStore` 都是独立的内容存储、保护与 GC 权威；所有实例能力完全同构，业务归属纯属 L1 编排。
+  - **`Root` 层完全对等（`0..N` 零特权）**：每个 Store 可持有 `0..N` 个完全对等的可变 Root；不存在默认根、主根、保留根、命名根、不可删根或创建顺序特权；打开、恢复或维护 Store **永不隐式创建任何 Root**。
+  - **全生命周期对等与闭包共享**：所有 Root（包括第一个与最后一个）均可显式创建、读取、提交与删除；多个 Root 可指向同一 HEAD CID 或共享任意子闭包。
+  - **业务语义纯属 L1**：Shared、Private、Workbench 挂载点与临时根租约完全由 L1 编排，L0 不感知任何上层业务角色。
+- **物理隔离与独占锁**：
+  - `ContentStore::open(config)` 对规范化数据目录取得 OS 级跨进程/同进程独占文件锁（随最后一个引用该 Store 的活跃对象释放），创建独立存储实例，各自拥有独立的目录、SQLite 数据库、块库、块预算、根表与 GC 队列，**绝不跨实例共享块库，也不允许同一目录被重复打开**。
+  - `create_root` 一律由 Store 自动生成不透明 `RootId`（UUID）；哪一个实例充当 `Shared Store`、哪一个充当 `Private Store`、哪些逻辑挂载点映射到哪个 `(store_identity, root_id)`，**完全由 L1 Host 编排与持久化**。
+- **核心能力**：
+  - 严格校验的 `raw` + UnixFS v1 `dag-pb` 块库、CARv1 流式导入导出、文件随机区间读、活跃操作 Pin（对外经由 `Captured` / `CapturedReader` 持有，内部由活跃操作 Pin 托管）与完整写屏障分代 GC（导入全程 Pin 并原子转交 `staging_ttl`、新增可达引用含复用旧块走写屏障、sweep 删除前复核）；
+  - 极简对等多可变根模型：所有根完全对等、无 L0 有效期概念（仅 `create_root` / `get_root` / `list_roots` / `delete_root` / 原子 CAS `commit`）；临时根的 TTL 与续租全部上移 L1 `ipab-host`（启动恢复对未知根默认隔离，绝不凭集合差自动删除）；
+  - **提交顺序钩子**：L0 不耦合 L1 事件总线实现，只在发布门锁内同步触发**非阻塞、不可重入**的 `RootEventHook`（返回轻量不透明 `EventToken`），保证**单 Store 落盘有序 + 全局事件分配全序**；
+  - **基础 Bundle 与 `TID`**：因 `core` 需要识别内容路径上的 Bundle 并据此拉起 App Bundle，保留 `.bundle.yaml` 原格式（五字段最小 Manifest）的严格解析与 canonical DAG-CBOR `TID` 派生；同时在受 GC Pin 保护的 `Captured` 视图上暴露底层只读图元（原始 link 列表、子视图导航、有界小文件读取），供 L1 无缝、无 GC 竞态地实现高阶包解壳。
 - **明确不做**：不识别签名包、版本包等任何高阶 Bundle 语义；内容导入永远没有授信副作用。
 
-### 3.2 `ipab-core-session`（进程面）
-- **职责**：
-  - 从 `ipab-core-store` 只读物化目标程序 Bundle（`innerCid`）；
-  - 跨平台受管进程树监督（Windows JobObject / POSIX 进程组）、NDJSON stdin/stdout 双向通道、有界二进制日志环与强杀清理；
-  - 进程生命周期事件回调（给同进程 Host 总线消费）。
-- **关键不变量——保留 `LaunchAuthorizer` 原子钩子**：
-  - `ipab-core-session` **不依赖 `ipab-trust`**，但保留一个极薄的 `LaunchAuthorizer` trait（返回 RAII Guard，在 OS `spawn` 瞬间持锁）。
-  - 目的：消除「Host 先查 Trust 通过、OS 真正 `spawn` 前刚好收到 `Revoke`」的 **TOCTOU 竞态窗口**。L1 Host 只需用 `TrustGate` 实现该 trait，既彻底解耦依赖，又守住原子并发安全。
+### 3.3 `ipab-core-instance`（受管运行实例面）
+> 将原 L0 `session` 正式更名为 `instance`（`InstanceManager` / 领域概念 `Instance` / 公开快照 `InstanceInfo`），彻底解除与上层交互 `Session` 及裸 OS `Process` 的命名冲突；L1 在 `Instance` 之上编排 `Service` 与 `Activity`。
+
+- **完整生命周期状态机与可撤销启动能力**：
+  - 活跃状态对外流转：`Starting`（内部细分为 `Preparing → Spawnable → Spawned`）→ `Running` → `Stopping`（终态退出仅通过 `on_exit` 唯一交付，内部槽位完整维护 8 态状态机：`Preparing → Spawnable → Spawned → Running`，`Spawned`/`Running` —`stop`→ `Stopping` —`kill`/`deadline`/自然退出→ `Terminating` → `Exited`，以及 `Preparing`/`Spawnable` —`cancel`/`error`/`timeout`/`panic`/`shutdown`→ `Revoked` → `Exited`）。
+  - `start(instance_id, spec)` 由调用方预分配并传入宿主机生命周期内永不复用的 `InstanceId`，调用即同步以 `Starting` 状态注册进活跃表并返回 `StartedInstance { info, io }`，**不拆分物化与拉起职责，也不在 L0 引入 `LaunchAuthorizer` 准入钩子**；每个成功接受的实例预留独立终态槽位，保证**恰有一次 `on_exit`**。
+  - `kill(instance_id)` 覆盖 `Starting`、`Running` 与 `Stopping`：若仍处于 `Preparing`/`Spawnable`（尚未完成 OS `spawn`），在同一状态锁下立即撤销 `ProcessSpawner` 能力（置为 `Revoked`）并撤销 `InstanceIo`、协作中止物化并清理后转入 `Exited`（即使外部任务延迟调用 `spawn()` 也会被拒绝）；若已进入 `Spawned`/`Running`/`Stopping`，则立即进入 `Terminating` 撤销 `InstanceIo`、终止受管进程树（Windows `CREATE_SUSPENDED` + `KILL_ON_JOB_CLOSE` JobObject / POSIX `setpgid` 进程组）并清理目录后转入 `Exited`。
+  - `InstanceManager` 具备 `Open → Closing → Closed` 关闭线性化状态机，`shutdown_all()` 切入 `Closing` 后原子拒绝新 `start()` 并统一回收全部活跃实例。
+- **零具体运行时知识 + 协议与日志缓冲上移至 L1**：
+  - **分层依据**：应用通信协议与 `stderr` 日志缓冲/留存策略与具体语言运行时一样，属于**应用运行时策略**，而非 OS 进程监督的固有能力（与 L0 不认识 Node.js / Python / Shebang 遵循同一原则）。将 NDJSON / `request` / `notify` 以及 `stderr` 日志缓冲/留存上移至 L1 `ipab-host` 后，L1 无需修改 L0 即可原生承载 IPAB NDJSON 应用、标准 MCP JSON-RPC 2.0 stdio Server、普通 CLI 工具、纯后台守护进程或自定义二进制协议，并按业务场景自由选择内存环形缓冲、磁盘日志、SSE 流式推送或直接丢弃。
+  - **控制反转 `RuntimeAdapter::launch(ctx, spawner)`**：`ipab-core-instance` 不内置任何具体运行时，物化完成后将 `(instance_id, workspace_dir, entry_path, app_cid, app_args)` 与一次性受管拉起句柄 `ProcessSpawner` 交给 L1 注入的 `RuntimeAdapter`：
+    - **运行时策略全归 L1**：Shebang 解析、白名单注册表、Node.js >= 22 确定性发现、未来扩展 Deno / Python / WASM / 原生二进制等，全部在 L1 侧装配，**无需修改 `core`**；
+    - **进程所有权始终留在 L0**：`spawner.spawn(spec)` 成功瞬间，OS 进程树句柄、stdio 管道与回收责任直接登记到 L0 活跃表，仅返回不透明确认令牌 `SpawnReceipt`（**绝不在 `spawn()` 期间交出裸 `ChildStdin`/`ChildStdout`/`ChildStderr`**）；`launch()` 完成时仅在 `instance_id`、`generation`、`state == Spawned` 且无已受理停止/终止请求时推进至 `Running` 并自动绑定 `InstanceIo`（若在 `Spawned` 态未取消/未停止即自然退出，合法 `SpawnReceipt` 仅授权输出流进入有界排空而不推进至 `Running`；其余已停止/已取消/已强杀场景下的迟到 `SpawnReceipt` 一律丢弃）——无论 `launch()` 随后 panic、返回 `Err` 或丢弃 `spawner`，L0 都能 100% 确定性回收；
+    - **绝对零 TOCTOU**：L1 在 `launch()` 中持有 `TrustGate` 锁完成最终授权并同步登记进 `TrustMonitor`（覆盖 `Starting`/`Running`），锁内调回 `spawner.spawn(spec)`，函数返回自动释锁；撤销时 `TrustMonitor` 在 `TrustGate` 内标定待杀集合、释锁后直接调用 `kill(instance_id)`。
+- **可撤销惰性绑定 `InstanceIo`（统一托管 `stdin`/`stdout`/`stderr`）与可执行统一停止截止时间**：
+  - `StartSpec` 携带 `stdio: StdioConfig`（按 `stdin`/`stdout`/`stderr` 各自独立配置 `StreamMode::Piped` 或 `StreamMode::Null`，例如无协议后台进程可将 `stdin`/`stdout` 设为 `Null` 同时保留 `stderr: Piped` 交由 L1 采集日志）。
+  - `start(instance_id, spec)` 直接返回 `StartedInstance { info, io }`，`InstanceIo { stdin, stdout, stderr }` 为槽位托管的可撤销惰性绑定包装器（各字段按 `StdioConfig` 为 `Option<...>`，不暴露可克隆的裸 OS 句柄）：`Starting` 期间挂起三路流读写（绝不提前泄露字节），且每路绑定前的 `shutdown()`/`Drop` 均不可逆记录（绝不在绑定后复活或遗留孤儿读端）；进入 `Running`（仅代表 OS 进程已存活，应用协议就绪由 L1 判定）自动绑定未关闭的底层 OS 管道；强制撤销路径（失败/取消/`kill`/`deadline`/`shutdown_all`）立即撤销全部三路 `InstanceIo` 并释放 OS 句柄，自然退出路径立即关闭 `stdin` 并对未放弃的 `stdout`/`stderr` 提供受 `io_drain_timeout` 约束的有界传输排空（超时硬截断，绝不依赖 L1 主动 Drop 或阻塞清理）。
+  - L0 `stop(instance_id, deadline)` 回归 OS 级有界停止并接受调用方传入的显式单调截止时间 `deadline: Instant`（`Starting` 撤销启动；`Spawned`/`Running` 进入内部 `Stopping`，POSIX 发送 `SIGTERM`，Windows 进入有界宽限等待，`deadline` 到期升级至 `Terminating` 强杀进程树）。L1 应用层优雅停止（协议关闭 / `InstanceStdin::shutdown()` 触发 EOF）与 L0 `stop(instance_id, deadline)` **共享同一可执行统一截止时间**（重复 `stop()` 不延长既有更早 `deadline`，已过期 `deadline` 立即强杀，L1 协议写阻塞不延误计时器）；Trust 撤销等安全止损始终直接调用 `kill(instance_id)`，不等待应用协议。
+- **威胁模型与资源边界**：
+  - 明确界定：L0 的进程树监督与只读物化面向**合作受管应用的进程树清理与防意外写入保护**（不宣称构成对抗同 UID 恶意 `setsid()` / `chmod` 的 OS 容器沙箱）。
+  - 彻底删除原 L0 硬编码的 `IPAB_KERNEL_ENDPOINT` / `instance_endpoint` 子进程环境注入；子进程默认在最小化清理后的受控环境中运行。
+  - L0 配有最大活跃实例数与物化字节/文件数预算；所有应用协议编解码、帧完整性、等待者预算、写队列背压、`stderr` 日志缓冲/留存策略及跨层终态事件排序（不在 `on_exit` 后继续发布协议消息）均归属 L1 `ipab-host`。若子进程需要访问 IPAB，与任何其他外部进程一样通过 L1 控制面与权限边界接入。
+- **轻量状态边界（去墓碑表、去 `Cursor`）**：
+  - L0 仅维护当前活跃实例表，不再保留 60 秒 `tombstones` 墓碑表或内部事件 `Cursor`。
+  - 实例退出时通过非阻塞 `on_exit` 回调一次性将最终 `ExitReason` 交还给 L1，退出历史、日志留存策略与全局事件水位完全由 L1 `ipab-host` 掌管。
+
+### 3.4 L0 `core` 绝对不做清单（Non-Goals 与依赖红线）
+以下 6 条作为 `ipab-core-*` 的架构硬红线，建仓与代码评审直接照单卡口：
+1. **零网络 / 零 IPC**：不引入 `axum`、`hyper`、`tower`、`rustls` 或任何 socket / named pipe 监听代码；
+2. **零 Trust / 零密码学签验**：不引入 JWS、Ed25519 或任何信任策略/准入判定逻辑（内容寻址哈希 `sha2` 除外）；
+3. **零高阶包语义**：不认识 Signed Bundle、Version Bundle 等任何上层封装格式；
+4. **零应用通信协议与日志留存耦合**：不内置 NDJSON、JSON-RPC、MCP、日志缓冲/留存策略或任何应用层帧编解码与请求/响应路由，仅通过可撤销惰性绑定 `InstanceIo` 统一管理 `stdin`/`stdout`/`stderr` 管道；
+5. **零全局可变单例**：所有状态随实例生灭，原生支持同进程多 `ContentStore` 与多 `InstanceManager`；
+6. **零隐式后台守护线程**：`core` 不私自启动全局定时/守护线程，GC 等维护操作全部由调用方显式触发或按需调度。
 
 ---
 
@@ -93,42 +136,45 @@ L0 改名为 `core` 后，必须像 `silvermoon-core` 一样保持极致的纯�
 ### 4.1 保留并重新打磨的 6 大核心职责
 
 #### 职责 1：Workbench 与双内容面编排（`ipab-host::workbench`）
-- **双树隔离**：
-  - **Shared Workbench**：常规共享内容树（挂载 `/ipab/apps/*`、`/ipab/bindings/*`、用户 Artifact 等），可被本地 IPC 和（开启时的）远端 Gateway 访问；
-  - **Private Root**：仅限本机高信任 IPC 访问的私有内容面，**物理隔离于独立 `ContentStore` 实例，绝不经由 Gateway 暴露**。
+- **双 Store 物理隔离与纯 L1 挂载编排**：
+  - L1 默认装配两个物理隔离且完全同构的 `ContentStore` 实例——**Shared Store** 与 **Private Store**——各自均可持有 `0..N` 个完全对等的普通 Root；
+  - Workbench 挂载点（`Shared Workbench Root` / `Private Workbench Root`）、访问策略与临时根租约纯属 L1 编排：Shared Workbench 挂载 `/ipab/apps/*`、`/ipab/bindings/*`、用户 Artifact 等，可被本地 IPC 和（开启时的）远端 Gateway 访问；Private Store 仅限本机高信任 IPC 访问，**绝不经由 Gateway 暴露任何内容或根**。
 - **临时根（Temporary Roots）**：为上传暂存、多步构建、CAR 导入提供带 TTL 租约的隔离根，到期自动回收引用。
 - **高阶包解析层（Higher-Order Bundles）**：
   - 在 `ipab-core-store` 之上统一认识标准高阶包（当前首推 **Signed Bundle 签名包**，未来可扩展 Version Bundle 等）；
   - 对上层提供统一的「逻辑视图」：inspect / open / launch 遇到高阶签名包时自动解壳校验并透传内层元数据。
 
 #### 职责 2：双链 Trust 权威与即时止损（`ipab-trust` + `ipab-host::trust_monitor`）
-- 详见第 5 节。核心是维护**物理独立于 Host 业务库的 `trust.sqlite3`**，通过同一把 `TrustGate` 串行锁协调 `install / apply / authorize_launch`，并在任何信任状态变更时由同进程 `TrustMonitor` 立即核对所有运行中的 Service/Activity，触发 Kill-Switch。
+- 详见第 5 节。核心是维护**物理独立于 Host 业务库的 `trust.sqlite3`**，通过同一把 `TrustGate` 串行锁协调 `install / apply / authorize_launch` 及 `TrustMonitor` 实例登记（覆盖 `Starting` 与 `Running` 实例）；任何信任状态变更时，在 `TrustGate` 内标定不再满足信任条件的受管实例并在释锁后立即调用 `kill(instance_id)` 触发 Kill-Switch。
 
-#### 职责 3：受管应用编排——Service、Activity 与 Handoff Note（`ipab-host::runtime`）
+#### 职责 3：受管应用编排与协议驱动——Service、Activity 与 Handoff Note（`ipab-host::runtime`）
 旧 Host 的核心业务抽象，需在 Rust 中用清晰的状态机重新打磨：
+- **App 协议驱动与 `stderr` 日志留存（NDJSON / MCP JSON-RPC / 日志采集）**：
+  - 在 L0 `start()` 返回的 `StartedInstance.io`（可撤销惰性绑定 `InstanceIo { stdin, stdout, stderr }`）之上，统一托管 IPAB NDJSON（`request`/`notify`）、标准 MCP JSON-RPC 2.0 stdio、普通 CLI、纯后台守护进程或自定义二进制协议，并全权负责 `stderr` 日志采集、缓冲与留存（内存环形缓冲、磁盘日志、SSE 流式推送或按需丢弃）；
+  - 独立承担帧完整性、单写者串行化、等待者取消与预算、写队列背压及跨层终态事件排序（保证 `on_exit` 之后不再对外发布协议消息），并与 L0 `stop(instance_id, deadline)` 共享同一停止截止时间。
 - **Service（常驻后台服务）**：
   - 面向“长期后台运行、按需路由调用”的 App；
   - 具备显式 `LaunchGrant`（记录 `TrustAnchor`、参数、能力边界与启用状态）、单实例约束、异常崩溃熔断（Circuit Breaker）与自动/手动启停。
 - **Activity（交互式会话活动）**：
   - 面向“打开某份 Artifact 进行审视/编辑”的有界交互会话；
-  - 支持多端附着（CLI / MCP Agent / 浏览器 UI 共享同一运行态）、有界事件日志流、优雅挂起窗口（5 秒停止窗口，Host 不代管应用内部草稿）。
+  - 支持多端附着（CLI / MCP Agent / 浏览器 UI 共享同一运行态）、有界事件日志流、优雅挂起窗口（应用层关闭与 L0 `stop(instance_id, deadline)` 共享 5 秒统一停止截止时间，Host 不代管应用内部草稿）。
 - **Handoff Note（交接笔记）**：
   - 围绕 Activity 的轻量结构化交接记录（带版本 CAS 与幂等保护），供人与多个 Agent 之间接续上下文。
 
 #### 职责 4：唯一本地控制面（`ipab-ipc`）
 - 通过本机 UDS（Linux/macOS）或 Named Pipe（Windows，严格 SID DACL + `PIPE_REJECT_REMOTE_CLIENTS`）提供单一 HTTP/1.1 + SSE 控制面。
 - **彻底统一错误模型**：所有错误一律收口为单一闭合的 `domain.camelCase` 错误码 + 结构化 `detail`（告别旧 Host 中 `note_conflict` / `SERVICE_NOT_FOUND` / `protocol.invalidRequest` 三套命名混用的历史伤疤）。
-- **统一单进程事件总线**：Content 换根、Session 生命周期、Activity 事件、Trust 变更共用同一套严格递增的事件水位（Cursor），不再需要跨进程对账。
+- **统一单进程事件总线**：Content 根生命周期（根创建、HEAD 变更、根删除）、Instance 生命周期、Activity 事件、Trust 变更共用同一套严格递增的事件水位（Cursor），不再需要跨进程对账。
 
 #### 职责 5：本地沙箱 UI 桥（`ipab-web-host`）
 - 默认按需启停的仅回环（`127.0.0.1`）HTTP + SSE 服务器；
-- 负责承载 MCP Apps 的 `ui://` View 静态资源与严格 CSP/opaque iframe 隔离，将浏览器视图桥接到对应 Activity 的 NDJSON 通道；
+- 负责承载 MCP Apps 的 `ui://` View 静态资源与严格 CSP/opaque iframe 隔离，将浏览器视图桥接到对应 Activity 在 L1 `ipab-host` 托管的 NDJSON / JSON-RPC 协议通道；
 - 定位清晰：只做 UI 渲染桥，不是另一套控制面，也不隔离 App 自身的 OS 进程。
 
 #### 职责 6：可选私有远端访问（`ipab-gateway`）
 - 默认**完全关闭（零 TCP 监听）**；
 - 显式启用时基于 `rustls` 提供双向认证（mTLS）的私有远端工作台访问，复用设备身份证书与成员名单校验；
-- 严格遵循安全边界：只暴露授权的 Shared 内容与受控调用，绝不透传 Private Root、本地 GC 或裸 Trust 修改，也不做隐式跨设备树同步。
+- 严格遵循安全边界：只暴露授权的 Shared 内容与受控调用，绝不暴露 Private Store 的任何内容或根、本地 GC 或裸 Trust 修改，也不做隐式跨设备树同步。
 
 ### 4.2 明确砍掉的 4 类旧 Host 历史包袱
 
@@ -208,10 +254,10 @@ L0 改名为 `core` 后，必须像 `silvermoon-core` 一样保持极致的纯�
 <state-dir>/
 ├── daemon.lock            # 实例独占锁（规范化路径哈希推导唯一 IPC 端点）
 ├── content/
-│   ├── shared/            # Shared Workbench ContentStore（块库 + 根表）
-│   └── private/           # Private Root ContentStore（物理隔离，Gateway 不可见）
+│   ├── shared/            # Shared Store（同构 ContentStore：独立块库、根表、GC 元数据）
+│   └── private/           # Private Store（同构 ContentStore：独立块库、根表、GC 元数据，Gateway 不可见）
 ├── host/
-│   └── host.sqlite3       # Service / Activity / LaunchGrant / HandoffNote / Gateway 配置
+│   └── host.sqlite3       # Store/Root 业务映射、临时根租约、创建意图、未知根隔离记录、Service / Activity / LaunchGrant / HandoffNote / Gateway 配置
 └── trust/                 # 物理独立目录与独立 ACL
     ├── root.jwk.json      # 只读外部冷根公钥（或由外部 --trust-root 指定）
     └── trust.sqlite3      # WAL + synchronous=FULL，损坏时仅 Trust/Launch 503 Fail-Closed
