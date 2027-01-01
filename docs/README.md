@@ -15,8 +15,11 @@
 | `ipab-core-instance` | [core/instance.md](./core/instance.md) | **已冻结（v0.1 Frozen，已通过架构 Sign-off）** | 3 个边界 Trait、内部 8 态槽位机、可撤销惰性绑定 `InstanceIo`、`InstanceManager`、`InstanceError` |
 | L0 不变量与 L1 装配范例 | [core/invariants.md](./core/invariants.md) | **已冻结（v0.1 Frozen，已通过架构 Sign-off）** | 跨库并发锁序、清理顺序、威胁模型边界、物理隔离与 L1 (`ipab-host`) 概念装配代码 |
 | L0 并发与多根验收矩阵 | [core/acceptance-matrix.md](./core/acceptance-matrix.md) | **已冻结（v0.1 Frozen，已通过架构 Sign-off）** | 19 项基础并发/恢复/`InstanceIo`/P1 验收项 + 14 项对等多根验收项（MR-01 ~ MR-14） |
-| L1 `host/` 规范 | `host/`（预留，待补齐） | 待规划 | `ipab-host`、`ipab-ipc`、`ipab-web-host`、`ipab-gateway`、`ipab-os-service` 详细设计 |
-| L1 `trust/` 规范 | `trust/`（预留，待补齐） | 待规划 | `ipab-trust`（物理隔离 `trust.sqlite3`、双信任链、`TrustGate`、Signed Bundle 解壳验签）与 `ipab-signer` |
+| **L1 需求与方案思路（第一阶段）** | [l1/requirements-and-approach.md](./l1/requirements-and-approach.md) | **已冻结（v2.0 Frozen，已通过 `gpt-6.3-astra` 架构 Sign-off）** | Boundary A 单人多设备互信、单 Store 三 Root（`shared`/`local`/`applications`）、统一控制面 Socket + `stdin` 引导 + `stdout/stderr` 日志、零高阶包语义 |
+| **L1 统一 JSON-RPC 2.0 API（第二阶段）** | [l1/api.md](./l1/api.md) | **已冻结（v6.1 Frozen，已通过 `gpt-6.3-astra` 终审）** | 7 命名空间（`system`/`fs`/`app`/`registry`/`service`/`instance`/`events`）34 正交调用方法 + 3 服务端方法、全裸流零 Base64、单一 `cursor`、零公开 `Principal` |
+| **L1 OpenRPC 1.3.2 机器契约** | [l1/openrpc.json](./l1/openrpc.json) | **已生成并校验（API v1.0.0）** | 符合 OpenRPC 1.3.2 行业标准的 JSON Schema 契约（34+3 方法、35 Schemas、31 Errors） |
+| **L1 离线交互式 HTML API 文档** | [l1/api-spec.html](./l1/api-spec.html) | **已生成（单文件离线版）** | 由 `openrpc.json` 驱动生成，零外部依赖，浏览器直接打开即可检索方法、展开 Schema 与复制 JSON-RPC 示例 |
+| 历史预留 `host/` · `trust/` | — | **已由 `l1/` 取代** | 原重型 PKI 双链 Trust 与 L2 协议（Web Host / Gateway）已按新分层取消或迁至 L2 |
 
 ---
 
@@ -46,6 +49,9 @@ docs/
 │   ├── instance.md              # ipab-core-instance 完整接口规范
 │   ├── invariants.md            # 跨库并发锁序、威胁模型与 L1 装配范例
 │   └── acceptance-matrix.md     # 并发/恢复/InstanceIo 与 MR-01~MR-14 验收矩阵
-├── host/                        # [预留] L1 Host / IPC / Web Host / Gateway / OS Service 规范
-└── trust/                       # [预留] L1 Trust 双信任链 / Signed Bundle / Signer 规范
+├── l1/                          # L1 核心服务层规范（两阶段均已冻结并通过 gpt-6.3-astra 架构 Sign-off）
+│   ├── requirements-and-approach.md # 第一阶段：用户侧需求、Boundary A 极简方案与并发/恢复契约（v2.0）
+│   ├── api.md                   # 第二阶段：7 命名空间无连接极简 API 与裸流数据面规范（v6.1）
+│   ├── openrpc.json             # 标准 OpenRPC 1.3.2 机器可读契约（34+3 方法、35 Schemas、31 Errors）
+│   └── api-spec.html            # 单文件离线交互式中文 HTML API 文档（双击即可浏览）
 ```

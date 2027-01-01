@@ -25,7 +25,7 @@
 4. **受控最小环境不变量**：`ProcessSpawner` 默认清空父进程环境变量，仅保留运行所需最小系统基线（如 Windows 的 `SYSTEMROOT`/`COMSPEC`、POSIX 的最小 `LANG` 等）及 `CommandSpec.extra_env`，**绝不注入 `IPAB_KERNEL_ENDPOINT` 或任何隐蔽控制面凭证**。
 5. **所有权链与 Store 物理隔离不变量**：
    - **通用 L0 不变量**：任意两个独立的 `ContentStore` 实例之间零共享块库、根表、缓存、保护集合（Pin / `staging_ttl` / `old_head_grace` / 写屏障）与 GC 队列，与实例数量和上层业务角色无关；完整内部所有权链为 `CapturedReader → Arc<ProtectionHandle>（内部）→ Arc<StoreInner> → 目录独占文件锁`，确保锁与 Pin 持续到最后一个依赖对象释放。
-   - **L1 部署约束**：Host 将 Shared Store 与 Private Store 分别作为独立的 `ContentStore` 实例挂载并施加各自访问边界。
+   - **L1 部署说明**：L0 原生支持多 `ContentStore` 物理隔离，亦可由 L1 在单一 `ContentStore` 内通过多对等 Root 组织不同写权限区域（当前 L1 采用单一 `ContentStore` + `shared` / `local` / `applications` 三独立 Root 方案，见 [L1 需求与方案思路](../l1/requirements-and-approach.md)）。
 
 ---
 
