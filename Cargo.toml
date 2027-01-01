@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ipab-core-types", "crates/ipab-core-store"]
+members = ["crates/ipab-core-types", "crates/ipab-core-instance", "crates/ipab-core-store"]
 resolver = "2"
 
 [workspace.package]
