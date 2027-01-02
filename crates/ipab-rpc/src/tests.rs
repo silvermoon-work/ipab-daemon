@@ -225,9 +225,10 @@ fn managed_child() {
     let temp = filename.with_extension("writing");
     std::fs::write(&temp, ticket).unwrap();
     std::fs::rename(temp, filename).unwrap();
-    for _ in 0..220 {
-        eprintln!("{}", "\u{263a}".repeat(900));
+    for i in 0..220 {
+        eprintln!("{i:03} {}", "\u{263a}".repeat(900));
     }
+    println!("stdout-tail");
     loop {
         std::thread::park();
     }
@@ -260,18 +261,71 @@ async fn startup_timeout_and_service_failure_reset() {
         json!({"appId":"app","appCid":bundle["cid"]}),
     )
     .await;
+    peer.ok(
+        &mut c,
+        "app.install",
+        json!({"appId":"other","appCid":bundle["cid"]}),
+    )
+    .await;
+    assert_eq!(
+        list_by_single_page(&mut peer, &mut c, "app.list", json!({}), "apps")
+            .await
+            .len(),
+        2
+    );
     peer.send(
         "instance.start",
         json!({"launch":{"kind":"app","appId":"app"}}),
     )
     .await;
     let expired = next_boot(&boot).await;
+    let mut observer = Peer::connect(&server);
+    let list = observer.ok(&mut c, "instance.list", json!({})).await;
+    let starting_id = &list["instances"][0]["instanceId"];
+    assert_eq!(list["instances"][0]["state"], "starting");
+    for method in ["instance.request", "instance.notify"] {
+        c.error(
+            method,
+            &observer
+                .call(
+                    method,
+                    json!({"instanceId":starting_id,"method":"test.starting"}),
+                )
+                .await,
+            "instance.notReady",
+        );
+    }
+    timeout(WAIT, async {
+        loop {
+            let active = observer
+                .ok(
+                    &mut c,
+                    "instance.get",
+                    json!({"instanceId":starting_id,"includeLogs":true}),
+                )
+                .await;
+            let logs = active["logs"].as_array().unwrap();
+            if logs.iter().any(|entry| entry["text"] == "stdout-tail")
+                && logs
+                    .iter()
+                    .any(|entry| entry["text"].as_str().unwrap().starts_with("219 "))
+            {
+                assert_log_tail(&active["logs"]);
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    observer.close().await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
     let failure = peer.read().await;
     c.error("instance.start", &failure, "instance.startupFailed");
     assert_eq!(failure["error"]["data"]["details"]["kind"], "helloTimeout");
+    assert_log_tail(&failure["error"]["data"]["details"]["logs"]);
     let mut late = Peer::connect(&server);
     c.error(
         "instance.hello",
@@ -301,6 +355,18 @@ async fn startup_timeout_and_service_failure_reset() {
         json!({"serviceId":"unit","appId":"app"}),
     )
     .await;
+    peer.ok(
+        &mut c,
+        "service.set",
+        json!({"serviceId":"second","appId":"other"}),
+    )
+    .await;
+    assert_eq!(
+        list_by_single_page(&mut peer, &mut c, "service.list", json!({}), "services")
+            .await
+            .len(),
+        2
+    );
     peer.ok(&mut c, "service.enable", service.clone()).await;
     let failed = timeout(WAIT, async {
         loop {
@@ -328,6 +394,22 @@ async fn startup_timeout_and_service_failure_reset() {
     .await;
     let mut app = Peer::connect(&server);
     let intro = next_boot(&boot).await;
+    let starting = peer.ok(&mut c, "service.get", service.clone()).await;
+    assert_eq!(starting["service"]["runtime"]["state"], "starting");
+    c.error(
+        "service.set",
+        &peer
+            .call(
+                "service.set",
+                json!({"serviceId":"unit","appId":"other","enabled":true}),
+            )
+            .await,
+        "service.invalidState",
+    );
+    assert_eq!(
+        peer.ok(&mut c, "service.get", service.clone()).await["service"],
+        starting["service"]
+    );
     app.ok(&mut c, "instance.hello", json!({"ticket":intro["ticket"]}))
         .await;
     timeout(WAIT, async {
@@ -347,6 +429,59 @@ async fn startup_timeout_and_service_failure_reset() {
     peer.close().await;
     server.shutdown().await;
     host.shutdown().await.unwrap();
+}
+
+fn assert_log_tail(value: &Value) {
+    let logs = value.as_array().unwrap();
+    let size = serde_json::to_vec(value).unwrap().len();
+    assert!((60 * 1024..=64 * 1024).contains(&size), "{size}");
+    assert!(logs.len() <= 200);
+    assert!(logs
+        .iter()
+        .all(|entry| entry["text"].as_str().unwrap().len() <= 2048));
+    assert!(logs
+        .iter()
+        .all(|entry| !entry["text"].as_str().unwrap().starts_with("000 ")));
+    assert!(logs.iter().any(|entry| {
+        let text = entry["text"].as_str().unwrap();
+        entry["stream"] == "stderr" && text.starts_with("219 ") && text.len() >= 2046
+    }));
+    assert!(logs
+        .iter()
+        .any(|entry| entry["stream"] == "stdout" && entry["text"] == "stdout-tail"));
+}
+
+async fn list_by_single_page(
+    peer: &mut Peer,
+    c: &mut Contract,
+    method: &str,
+    base: Value,
+    key: &str,
+) -> Vec<Value> {
+    let mut params = base.clone();
+    params["limit"] = 1.into();
+    let mut entries = Vec::new();
+    loop {
+        let page = peer.ok(c, method, params.clone()).await;
+        let batch = page[key].as_array().unwrap();
+        assert!(batch.len() <= 1);
+        for entry in batch {
+            assert!(!entries.contains(entry), "{method}: duplicate {entry}");
+            entries.push(entry.clone());
+        }
+        let Some(cursor) = page.get("nextPageCursor") else {
+            break;
+        };
+        assert_eq!(batch.len(), 1);
+        assert_ne!(Some(cursor), params.get("pageCursor"));
+        params["pageCursor"] = cursor.clone();
+    }
+    assert_eq!(
+        peer.ok(c, method, base).await[key],
+        json!(entries),
+        "{method}: continuation lost records"
+    );
+    entries
 }
 
 async fn next_boot(dir: &Path) -> Value {
@@ -397,6 +532,12 @@ async fn upload(io: &mut (impl AsyncRead + AsyncWrite + Unpin), bytes: &[u8]) {
 }
 
 async fn download(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Vec<u8> {
+    let out = download_frames(io).await;
+    io.write_u8(0).await.unwrap();
+    out
+}
+
+async fn download_frames(io: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let size = timeout(WAIT, io.read_u32()).await.unwrap().unwrap() as usize;
@@ -409,7 +550,6 @@ async fn download(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Vec<u8> {
         io.read_exact(&mut out[start..]).await.unwrap();
     }
 
-    io.write_u8(0).await.unwrap();
     out
 }
 
@@ -579,6 +719,51 @@ async fn ndjson_bounds_id_paths_and_notification_side_effects() {
         } else {
             assert_eq!(response["id"], id);
         }
+        for id in [
+            json!(-9007199254740991_i64),
+            json!(0),
+            json!(9007199254740991_u64),
+            json!(format!("\"{}", "é".repeat(62))),
+        ] {
+            peer.write(&json!({"jsonrpc":"2.0","id":id,"method":"system.info","params":{}}))
+                .await;
+            assert_eq!(peer.read().await["id"], id);
+        }
+        let path_at_limit = format!(
+            "/{}/{}",
+            vec!["é".repeat(127); 16].join("/"),
+            "x".repeat(15)
+        );
+        assert_eq!(path_at_limit.len(), 4096);
+        let c = Contract::new();
+        for (path, accepted) in [
+            (&path_at_limit, true),
+            (&format!("{path_at_limit}x"), false),
+        ] {
+            let target = json!({"kind":"root","root":"shared","path":path});
+            for (method, params) in [
+                ("fs.stat", json!({"target":target})),
+                (
+                    "fs.write",
+                    json!({"root":"shared","changes":[{"op":"delete","path":path}]}),
+                ),
+                (
+                    "fs.write",
+                    json!({"root":"shared","changes":[{"op":"copy","from":path,"to":"/dest"}]}),
+                ),
+                (
+                    "fs.write",
+                    json!({"root":"shared","changes":[{"op":"move","from":"/missing","to":path}]}),
+                ),
+            ] {
+                let response = peer.call(method, params).await;
+                if accepted {
+                    c.error(method, &response, "fs.notFound");
+                } else {
+                    assert_eq!(response["error"]["code"], -32600);
+                }
+            }
+        }
     }
     let path = format!("/{}", "\u{e9}".repeat(2048));
     assert_eq!(
@@ -663,6 +848,7 @@ async fn real_host_all_methods_and_directive_290() {
     let target = json!({"kind":"cid","cid":bundle});
     let stat = peer.ok(&mut c, "fs.stat", json!({"target":target})).await;
     let tid = &stat["details"]["bundle"]["tid"];
+    verify_method_errors(&mut peer, &c, tid).await;
     peer.ok(
         &mut c,
         "fs.exportPath",
@@ -686,6 +872,18 @@ async fn real_host_all_methods_and_directive_290() {
         )
         .await;
     assert_ne!(next["entries"][0]["name"], out["entries"][0]["name"]);
+    assert_eq!(
+        list_by_single_page(
+            &mut peer,
+            &mut c,
+            "fs.list",
+            json!({"target":target}),
+            "entries"
+        )
+        .await
+        .len(),
+        3
+    );
 
     let mut watcher = Peer::connect(&server);
     let sub = watcher.ok(&mut c, "events.subscribe", json!({"subscription":{"kind":"authority","topics":[{"topic":"fs","roots":["shared"]}]}})).await;
@@ -693,6 +891,7 @@ async fn real_host_all_methods_and_directive_290() {
     assert_eq!(changed["changed"], true);
     let event = watcher.read().await;
     c.server_call("events.notify", &event, false);
+    assert_eq!(event["params"]["event"]["cursor"], changed["cursor"]);
     assert_eq!(
         event["params"]["event"]["subscriptionId"],
         sub["subscriptionId"]
@@ -704,6 +903,24 @@ async fn real_host_all_methods_and_directive_290() {
             json!({"subscriptionId":sub["subscriptionId"]}),
         )
         .await;
+    let root = json!({"kind":"root","root":"shared","path":"/"});
+    for (params, kind) in [
+        (
+            json!({"root":"shared","expectedHeadCid":changed["previousHeadCid"],"changes":[{"op":"mkdir","path":"/cas"}]}),
+            "headMismatch",
+        ),
+        (
+            json!({"root":"shared","changes":[{"op":"set","path":"/bundle","cid":bundle,"condition":{"kind":"mustNotExist"}}]}),
+            "conditionFailed",
+        ),
+    ] {
+        let response = peer.call("fs.write", params).await;
+        c.error("fs.write", &response, "common.conflict");
+        assert_eq!(response["error"]["data"]["details"]["kind"], kind);
+    }
+    let unchanged = peer.ok(&mut c, "fs.stat", json!({"target":root})).await;
+    assert_eq!(unchanged["cursor"], changed["cursor"]);
+    assert_eq!(unchanged["cid"], changed["headCid"]);
 
     let car_range =
         json!({"spec":{"direction":"download","target":target,"car":true,"range":{"start":0}}});
@@ -714,6 +931,33 @@ async fn real_host_all_methods_and_directive_290() {
         json!({"code":-32602,"message":"Invalid params"})
     );
     let file = json!({"kind":"cid","cid":bundle,"path":"/entry.txt"});
+    let file_details = peer.ok(&mut c, "fs.stat", json!({"target":file})).await;
+    assert_eq!(file_details["details"]["kind"], "file");
+    let directory = peer.ok(&mut c, "fs.stat", json!({"target":root})).await;
+    assert_eq!(directory["details"]["kind"], "directory");
+    let child = peer.ok(&mut c, "fs.list", json!({"target":root})).await;
+    assert_eq!(child["entries"][0]["kind"], "bundle");
+    let conflict = peer
+        .call(
+            "fs.write",
+            json!({"root":"shared","changes":[{"op":"mkdir","path":"/bundle/entry.txt/child"}]}),
+        )
+        .await;
+    c.error("fs.write", &conflict, "fs.pathConflict");
+    let forbidden = peer
+        .call(
+            "fs.write",
+            json!({"root":"applications","changes":[{"op":"mkdir","path":"/blocked"}]}),
+        )
+        .await;
+    c.error("fs.write", &forbidden, "auth.forbidden");
+    let bad_app = peer
+        .call(
+            "app.install",
+            json!({"appId":"not-a-bundle","appCid":file_details["cid"]}),
+        )
+        .await;
+    c.error("app.install", &bad_app, "fs.invalidGraph");
     for range in [
         json!({"start":3,"endInclusive":2}),
         json!({"start":0,"endInclusive":7}),
@@ -733,6 +977,150 @@ async fn real_host_all_methods_and_directive_290() {
         (&boot, bundle, tid, target, file),
     )
     .await;
+}
+
+async fn verify_method_errors(peer: &mut Peer, c: &Contract, tid: &Value) {
+    let target = json!({"kind":"root","root":"local","path":"/missing"});
+    let instance = json!({"instanceId":"10000000-0000-4000-8000-000000000000"});
+    for (method, params, error) in [
+        ("fs.stat", json!({"target":target}), "fs.notFound"),
+        ("fs.list", json!({"target":target}), "fs.notFound"),
+        (
+            "fs.write",
+            json!({"root":"local","changes":[{"op":"delete","path":"/missing"}]}),
+            "fs.notFound",
+        ),
+        (
+            "fs.write",
+            json!({"root":"local","changes":[{"op":"mkdir","path":"/a//b"}]}),
+            "fs.invalidPath",
+        ),
+        (
+            "fs.openStream",
+            json!({"spec":{"direction":"download","target":target}}),
+            "fs.notFound",
+        ),
+        (
+            "fs.abortStream",
+            json!({"streamId":instance["instanceId"]}),
+            "fs.streamNotFound",
+        ),
+        (
+            "app.install",
+            json!({"appId":"unknown","appCid":PORTABLE_RAW}),
+            "fs.notFound",
+        ),
+        (
+            "app.uninstall",
+            json!({"appId":"unknown"}),
+            "app.notInstalled",
+        ),
+        (
+            "registry.get",
+            json!({"artifactTid":tid}),
+            "common.notFound",
+        ),
+        (
+            "registry.delete",
+            json!({"artifactTid":tid}),
+            "common.notFound",
+        ),
+        (
+            "registry.resolve",
+            json!({"query":{"kind":"target","target":target}}),
+            "fs.notFound",
+        ),
+        (
+            "registry.resolve",
+            json!({"query":{"kind":"tid","artifactTid":tid}}),
+            "registry.unmapped",
+        ),
+        (
+            "registry.resolve",
+            json!({"query":{"kind":"tid","artifactTid":tid},"preferredAppId":"unknown"}),
+            "app.notInstalled",
+        ),
+        (
+            "registry.set",
+            json!({"artifactTid":tid,"appIds":["unknown"],"expectedRev":1}),
+            "common.notFound",
+        ),
+        (
+            "service.set",
+            json!({"serviceId":"unknown","appId":"unknown","expectedRev":1}),
+            "common.notFound",
+        ),
+        (
+            "service.set",
+            json!({"serviceId":"unknown","appId":"unknown"}),
+            "app.notInstalled",
+        ),
+        (
+            "service.get",
+            json!({"serviceId":"unknown"}),
+            "service.notFound",
+        ),
+        (
+            "service.enable",
+            json!({"serviceId":"unknown"}),
+            "service.notFound",
+        ),
+        (
+            "service.disable",
+            json!({"serviceId":"unknown"}),
+            "service.notFound",
+        ),
+        (
+            "service.delete",
+            json!({"serviceId":"unknown"}),
+            "service.notFound",
+        ),
+        (
+            "instance.start",
+            json!({"launch":{"kind":"target","target":target}}),
+            "fs.notFound",
+        ),
+        (
+            "instance.start",
+            json!({"launch":{"kind":"app","appId":"unknown"}}),
+            "app.notInstalled",
+        ),
+        ("instance.stop", instance.clone(), "instance.notFound"),
+        ("instance.get", instance.clone(), "instance.notFound"),
+        (
+            "instance.request",
+            json!({"instanceId":instance["instanceId"],"method":"test.missing"}),
+            "instance.notFound",
+        ),
+        (
+            "instance.notify",
+            json!({"instanceId":instance["instanceId"],"method":"test.missing"}),
+            "instance.notFound",
+        ),
+        (
+            "app.list",
+            json!({"pageCursor":"invalid"}),
+            "common.invalidPageCursor",
+        ),
+        (
+            "registry.list",
+            json!({"pageCursor":"invalid"}),
+            "common.invalidPageCursor",
+        ),
+        (
+            "service.list",
+            json!({"pageCursor":"invalid"}),
+            "common.invalidPageCursor",
+        ),
+        (
+            "instance.list",
+            json!({"pageCursor":"invalid"}),
+            "common.invalidPageCursor",
+        ),
+    ] {
+        c.check(&c.params(method), &params);
+        c.error(method, &peer.call(method, params).await, error);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1108,6 +1496,28 @@ async fn platform_byte_transport_and_no_follow_paths() {
     server.shutdown().await;
     host.shutdown().await.unwrap();
 }
+fn rejects_result_variant(
+    contract: &Contract,
+    method: &str,
+    valid: &Value,
+    key: &str,
+    value: Option<Value>,
+) {
+    let schema = &contract.method(method)["result"]["schema"];
+    let validator = contract.validator(schema);
+    assert!(validator.is_valid(valid));
+    let mut bad = valid.clone();
+    if let Some(value) = value {
+        bad[key] = value;
+    } else {
+        bad.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    assert!(
+        !validator.is_valid(&bad),
+        "{method}: invalid {key} accepted"
+    );
+}
+
 async fn finish_contract_fixture(
     (host, server, mut c, mut peer, mut watcher): (Host, RpcServer, Contract, Peer, Peer),
     (boot, bundle, tid, target, file): (&Path, &Value, &Value, Value, Value),
@@ -1120,6 +1530,7 @@ async fn finish_contract_fixture(
         )
         .await;
     assert!(up.get("car").is_none());
+    rejects_result_variant(&c, "fs.openStream", &up, "car", Some(json!(false)));
     assert_eq!(up["maxTotalBytes"], 8_589_934_592_u64);
     c.error(
         "fs.openStream",
@@ -1145,19 +1556,34 @@ async fn finish_contract_fixture(
     upload(&mut data(&server, &up["ticket"]).await, b"fixture").await;
     let receipt = peer.ok(&mut c, "fs.finishStream", stream_id).await;
     assert_eq!(receipt["sizeBytes"], 7);
+    rejects_result_variant(
+        &c,
+        "fs.finishStream",
+        &receipt,
+        "completed",
+        Some(json!(true)),
+    );
     let dl = peer.ok(&mut c, "fs.openStream", json!({"spec":{"direction":"download","target":file,"range":{"start":1,"endInclusive":4}}})).await;
     assert_eq!(dl["totalSizeBytes"], 4);
+    rejects_result_variant(&c, "fs.openStream", &dl, "totalSizeBytes", None);
     assert_eq!(dl["maxTotalBytes"], 8_589_934_592_u64);
-    assert_eq!(
-        download(&mut data(&server, &dl["ticket"]).await).await,
-        b"ixtu"
-    );
-    peer.ok(
-        &mut c,
+    let mut transport = data(&server, &dl["ticket"]).await;
+    assert_eq!(download_frames(&mut transport).await, b"ixtu");
+    let finish = json!({"streamId":dl["streamId"]});
+    c.error(
         "fs.finishStream",
-        json!({"streamId":dl["streamId"]}),
-    )
-    .await;
+        &peer.call("fs.finishStream", finish.clone()).await,
+        "fs.streamIncomplete",
+    );
+    transport.write_u8(0).await.unwrap();
+    assert_eq!(transport.read(&mut [0; 1]).await.unwrap(), 0);
+    let downloaded = peer.ok(&mut c, "fs.finishStream", finish.clone()).await;
+    rejects_result_variant(&c, "fs.finishStream", &downloaded, "completed", None);
+    c.error(
+        "fs.finishStream",
+        &peer.call("fs.finishStream", finish).await,
+        "fs.streamNotFound",
+    );
     let dl = peer
         .ok(
             &mut c,
@@ -1166,6 +1592,7 @@ async fn finish_contract_fixture(
         )
         .await;
     assert!(dl.get("totalSizeBytes").is_none());
+    rejects_result_variant(&c, "fs.openStream", &dl, "totalSizeBytes", Some(json!(0)));
     assert_eq!(dl["maxTotalBytes"], 8_589_934_592_u64);
     let archive = download(&mut data(&server, &dl["ticket"]).await).await;
     peer.ok(
@@ -1207,9 +1634,66 @@ async fn finish_contract_fixture(
         json!({"appId":"fixture","appCid":bundle}),
     )
     .await;
+    let duplicate = peer
+        .call("app.install", json!({"appId":"fixture","appCid":bundle}))
+        .await;
+    c.error("app.install", &duplicate, "app.alreadyInstalled");
     peer.ok(&mut c, "app.list", json!({})).await;
+    let authority = watcher.ok(&mut c, "events.subscribe",
+        json!({"subscription":{"kind":"authority","topics":[{"topic":"registry"},{"topic":"fs","roots":["local"]}]}})).await;
     let full = peer.ok(&mut c, "registry.set", json!({"artifactTid":tid,"appIds":["fixture","fixture"],"title":"T","description":"D","defaultAppId":"fixture"})).await;
+    let registry_event = watcher.read().await;
+    c.server_call("events.notify", &registry_event, false);
+    assert_eq!(registry_event["params"]["event"]["topic"], "registry");
+    let write = peer
+        .ok(
+            &mut c,
+            "fs.write",
+            json!({"root":"local","changes":[{"op":"mkdir","path":"/after-registry"}]}),
+        )
+        .await;
+    let fs_event = watcher.read().await;
+    c.server_call("events.notify", &fs_event, false);
+    assert_eq!(fs_event["params"]["event"]["cursor"], write["cursor"]);
+    assert!(
+        write["cursor"].as_u64().unwrap()
+            > registry_event["params"]["event"]["cursor"]
+                .as_u64()
+                .unwrap()
+    );
+    watcher
+        .ok(
+            &mut c,
+            "events.unsubscribe",
+            json!({"subscriptionId":authority["subscriptionId"]}),
+        )
+        .await;
     assert_eq!(full["binding"]["appIds"], json!(["fixture"]));
+    for (params, error) in [
+        (
+            json!({"artifactTid":tid,"appIds":["not-installed"]}),
+            "app.notInstalled",
+        ),
+        (
+            json!({"artifactTid":tid,"appIds":vec!["fixture";65]}),
+            "common.limitExceeded",
+        ),
+        (
+            json!({"artifactTid":tid,"appIds":["fixture"],"description":"x".repeat(8 * 1024)}),
+            "common.limitExceeded",
+        ),
+    ] {
+        c.error(
+            "registry.set",
+            &peer.call("registry.set", params).await,
+            error,
+        );
+    }
+    assert_eq!(
+        peer.ok(&mut c, "registry.get", json!({"artifactTid":tid}))
+            .await["binding"],
+        full["binding"]
+    );
     assert_eq!(
         peer.ok(
             &mut c,
@@ -1235,7 +1719,58 @@ async fn finish_contract_fixture(
             .await["binding"],
         thin["binding"]
     );
-    peer.ok(&mut c, "registry.list", json!({})).await;
+    let second_artifact = boot.with_file_name("second-artifact");
+    std::fs::create_dir(&second_artifact).unwrap();
+    std::fs::write(
+        second_artifact.join(".bundle.yaml"),
+        b"entry: index.txt\ntype: type.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(second_artifact.join("index.txt"), b"second").unwrap();
+    std::fs::write(
+        second_artifact.join("type.yaml"),
+        b"contentType: application/json",
+    )
+    .unwrap();
+    let second_bundle = peer
+        .ok(
+            &mut c,
+            "fs.importPath",
+            json!({"localPath":second_artifact}),
+        )
+        .await;
+    let second_stat = peer
+        .ok(
+            &mut c,
+            "fs.stat",
+            json!({"target":{"kind":"cid","cid":second_bundle["cid"]}}),
+        )
+        .await;
+    let second_tid = &second_stat["details"]["bundle"]["tid"];
+    assert_ne!(second_tid, tid);
+    peer.ok(
+        &mut c,
+        "registry.set",
+        json!({"artifactTid":second_tid,"appIds":["fixture"]}),
+    )
+    .await;
+    assert_eq!(
+        list_by_single_page(&mut peer, &mut c, "registry.list", json!({}), "bindings")
+            .await
+            .len(),
+        2
+    );
+    let rejected = peer
+        .call(
+            "registry.delete",
+            json!({"artifactTid":tid,"expectedRev":full["binding"]["rev"]}),
+        )
+        .await;
+    c.error("registry.delete", &rejected, "common.conflict");
+    assert_eq!(
+        rejected["error"]["data"]["details"]["actualRev"],
+        thin["binding"]["rev"]
+    );
     peer.ok(
         &mut c,
         "registry.delete",
@@ -1253,6 +1788,34 @@ async fn finish_contract_fixture(
     assert_eq!(thin["service"]["appArgs"], json!([]));
     assert_eq!(thin["service"]["enabled"], false);
     assert!(thin["service"].get("title").is_none());
+    let mut boundary =
+        json!({"serviceId":"svc","appId":"fixture","enabled":false,"appArgs":[],"description":""});
+    let room = 48 * 1024 - serde_json::to_vec(&boundary).unwrap().len();
+    boundary["description"] = "d".repeat(room).into();
+    let max = peer.ok(&mut c, "service.set", boundary.clone()).await;
+    assert!(serde_json::to_vec(&max["service"]).unwrap().len() <= 64 * 1024);
+    boundary["description"] = "d".repeat(room + 1).into();
+    c.error(
+        "service.set",
+        &peer.call("service.set", boundary).await,
+        "common.limitExceeded",
+    );
+    assert_eq!(
+        peer.ok(&mut c, "service.get", json!({"serviceId":"svc"}))
+            .await["service"],
+        max["service"]
+    );
+    let conflict = peer
+        .call(
+            "service.set",
+            json!({"serviceId":"svc","appId":"fixture","expectedRev":thin["service"]["rev"]}),
+        )
+        .await;
+    c.error("service.set", &conflict, "common.conflict");
+    assert_eq!(
+        conflict["error"]["data"]["details"]["kind"],
+        "revisionMismatch"
+    );
     peer.ok(&mut c, "service.list", json!({})).await;
     peer.ok(&mut c, "service.get", json!({"serviceId":"svc"}))
         .await;
@@ -1279,6 +1842,7 @@ async fn finish_contract_fixture(
         .ok(&mut c, "instance.get", json!({"instanceId":id}))
         .await;
     assert_eq!(plain["kind"], "snapshot");
+    rejects_result_variant(&c, "instance.get", &plain, "logs", Some(json!([])));
     let logged = peer
         .ok(
             &mut c,
@@ -1287,6 +1851,7 @@ async fn finish_contract_fixture(
         )
         .await;
     assert_eq!(logged["kind"], "withLogs");
+    rejects_result_variant(&c, "instance.get", &logged, "logs", None);
     assert!(serde_json::to_vec(&logged["logs"]).unwrap().len() <= 65536);
     assert!(logged["logs"]
         .as_array()
@@ -1375,6 +1940,7 @@ async fn finish_contract_fixture(
     app.close().await;
     peer.ok(&mut c, "service.enable", json!({"serviceId":"svc"}))
         .await;
+    let old_start = next_boot(boot).await;
     peer.ok(
         &mut c,
         "service.disable",
@@ -1385,6 +1951,45 @@ async fn finish_contract_fixture(
         .await;
     peer.ok(&mut c, "app.uninstall", json!({"appId":"fixture"}))
         .await;
+    let installed = peer
+        .ok(
+            &mut c,
+            "app.install",
+            json!({"appId":"fixture","appCid":bundle}),
+        )
+        .await;
+    let next_generation = installed["installGeneration"].as_u64().unwrap();
+    assert!(next_generation > hello["instance"]["installGeneration"].as_u64().unwrap());
+    let launch = json!({"launch":{"kind":"app","appId":"fixture"},"idleTimeoutMs":0});
+    peer.send("instance.start", launch.clone()).await;
+    let fresh = next_boot(boot).await;
+    let mut bad = Peer::connect(&server);
+    c.error(
+        "instance.hello",
+        &bad.call("instance.hello", json!({"ticket":old_start["ticket"]}))
+            .await,
+        "auth.forbidden",
+    );
+    c.error(
+        "instance.hello",
+        &bad.call("instance.hello", json!({"ticket":fresh["ticket"]}))
+            .await,
+        "auth.forbidden",
+    );
+    bad.close().await;
+    let mut fresh_peer = Peer::connect(&server);
+    let bound = fresh_peer
+        .ok(&mut c, "instance.hello", json!({"ticket":fresh["ticket"]}))
+        .await;
+    assert_eq!(bound["instance"]["installGeneration"], next_generation);
+    assert_ne!(bound["instance"]["instanceId"], *id);
+    let started = peer.read().await;
+    c.success("instance.start", &launch, &started["result"]);
+    assert_eq!(
+        started["result"]["instance"]["instanceId"],
+        bound["instance"]["instanceId"]
+    );
+    fresh_peer.close().await;
     let expected = Method::ALL
         .iter()
         .filter(|m| m.direction() == Direction::Call)
@@ -1431,6 +2036,12 @@ async fn verify_pending_isolation(
     c.success("instance.start", &start, &peer.read().await["result"]);
     let second = &hello["instance"]["instanceId"];
     assert_ne!(second, instance);
+    assert_eq!(
+        list_by_single_page(peer, c, "instance.list", json!({}), "instances")
+            .await
+            .len(),
+        2
+    );
 
     let mut other = Peer::connect(server);
     peer.send(
@@ -1503,6 +2114,7 @@ async fn verify_pending_isolation(
     assert_eq!(peer.read().await["result"]["result"], "correct target");
 
     verify_relay_budgets(c, peer, app, instance).await;
+    verify_control_saturation(server, c, app, instance).await;
 
     let event = json!({"kind":"application","subscriptionId":"0".repeat(36),"instanceId":instance,"name":"edge","payload":""});
     let body = 65_536 - serde_json::to_vec(&event).unwrap().len();
@@ -1556,6 +2168,46 @@ async fn verify_pending_isolation(
         "instance.relayTimeout",
     );
     other.close().await;
+}
+
+async fn verify_control_saturation(
+    server: &RpcServer,
+    c: &mut Contract,
+    app: &mut Peer,
+    instance: &Value,
+) {
+    let mut saturated = Peer::connect(server);
+    let params = json!({"instanceId":instance,"method":"test.saturated","timeoutMs":300000});
+    let mut ids = Vec::new();
+    for _ in 0..64 {
+        saturated.send("instance.request", params.clone()).await;
+        ids.push(app.read().await["id"].clone());
+    }
+    let rejected = saturated.call("instance.request", params).await;
+    c.error("instance.request", &rejected, "instance.backpressure");
+    saturated.send("system.info", json!({})).await;
+    let info_id = saturated.id;
+    assert!(
+        timeout(Duration::from_millis(20), saturated.io.fill_buf())
+            .await
+            .is_err(),
+        "ordinary calls wait for admission without emitting a domain error"
+    );
+    app.write(&json!({"jsonrpc":"2.0","id":ids[0],"result":null}))
+        .await;
+    let mut seen = HashSet::new();
+    for _ in 0..2 {
+        let response = saturated.read().await;
+        assert!(seen.insert(response["id"].as_u64().unwrap()));
+        if response["id"] == info_id {
+            assert!(response.get("error").is_none(), "{response}");
+            c.success("system.info", &json!({}), &response["result"]);
+        } else {
+            assert_eq!(response["id"], 1);
+            assert_eq!(response["result"], json!({"ok":true,"result":null}));
+        }
+    }
+    saturated.close().await;
 }
 
 async fn verify_relay_budgets(c: &mut Contract, peer: &mut Peer, app: &mut Peer, instance: &Value) {
@@ -1693,6 +2345,42 @@ async fn closed_parameter_branches_are_rejected_on_wire() {
     let mut peer = Peer::connect(&server);
     let c = Contract::new();
     let root = json!({"kind":"root","root":"local","path":"/"});
+    let malformed = json!({"kind":"root","root":"local","path":"/a//b"});
+    for (method, params) in [
+        (
+            "fs.openStream",
+            json!({"spec":{"direction":"download","target":malformed}}),
+        ),
+        (
+            "fs.openStream",
+            json!({"spec":{"direction":"download","target":malformed,"car":true}}),
+        ),
+        (
+            "registry.resolve",
+            json!({"query":{"kind":"target","target":malformed}}),
+        ),
+        (
+            "instance.start",
+            json!({"launch":{"kind":"target","target":malformed}}),
+        ),
+        (
+            "instance.start",
+            json!({"launch":{"kind":"app","appId":"x","target":malformed}}),
+        ),
+    ] {
+        c.check(&c.params(method), &params);
+        assert_eq!(
+            peer.call(method, params).await["error"],
+            json!({"code":-32602,"message":"Invalid params"})
+        );
+    }
+    for method in ["fs.stat", "fs.list"] {
+        c.error(
+            method,
+            &peer.call(method, json!({"target":malformed})).await,
+            "fs.invalidPath",
+        );
+    }
     for (method, params) in [
         ("fs.stat", json!({"target":{"kind":"root","root":"local"}})),
         (
@@ -1785,6 +2473,506 @@ async fn closed_parameter_branches_are_rejected_on_wire() {
         );
     }
 
+    peer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn write_cursor_survives_restart_and_marks_exact_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut c = Contract::new();
+    let mut previous = None;
+    for epoch in 0..2 {
+        let host = host(&temp, None);
+        let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+        let mut peer = Peer::connect(&server);
+        if let Some(after) = previous {
+            c.error(
+                "events.subscribe",
+                &peer
+                    .call(
+                        "events.subscribe",
+                        json!({"subscription":{"kind":"authority","after":after}}),
+                    )
+                    .await,
+                "events.resyncRequired",
+            );
+        }
+        let mut watcher = Peer::connect(&server);
+        let sub = watcher
+            .ok(
+                &mut c,
+                "events.subscribe",
+                json!({"subscription":{"kind":"authority"}}),
+            )
+            .await;
+        let first = peer
+            .ok(
+                &mut c,
+                "fs.write",
+                json!({"root":"local","changes":[{"op":"mkdir","path":format!("/epoch-{epoch}")}]}),
+            )
+            .await;
+        let cursor = first["cursor"].as_u64().unwrap();
+        assert!(cursor > sub["cursor"].as_u64().unwrap());
+        assert_eq!(watcher.read().await["params"]["event"]["cursor"], cursor);
+        let replay = watcher
+            .ok(
+                &mut c,
+                "events.subscribe",
+                json!({"subscription":{"kind":"authority","after":cursor}}),
+            )
+            .await;
+        assert_eq!(replay["cursor"], cursor);
+        watcher
+            .ok(
+                &mut c,
+                "events.unsubscribe",
+                json!({"subscriptionId":sub["subscriptionId"]}),
+            )
+            .await;
+        let second = peer
+            .ok(
+                &mut c,
+                "fs.write",
+                json!({"root":"local","changes":[{"op":"mkdir","path":format!("/next-{epoch}")}]}),
+            )
+            .await;
+        assert_eq!(second["cursor"], cursor + 1);
+        let next = watcher.read().await;
+        assert_eq!(
+            next["params"]["event"]["subscriptionId"],
+            replay["subscriptionId"]
+        );
+        assert_eq!(next["params"]["event"]["cursor"], second["cursor"]);
+        previous = second["cursor"].as_u64();
+        watcher.close().await;
+        peer.close().await;
+        server.shutdown().await;
+        host.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bad_or_missing_download_ack_never_completes_the_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host(&temp, None);
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let mut c = Contract::new();
+    let local = temp.path().join("payload");
+    std::fs::write(&local, b"payload").unwrap();
+    let receipt = peer
+        .ok(&mut c, "fs.importPath", json!({"localPath":local}))
+        .await;
+    for ack in [Some(1), None] {
+        let issued = peer.ok(&mut c, "fs.openStream", json!({"spec":{"direction":"download","target":{"kind":"cid","cid":receipt["cid"]}}})).await;
+        let mut client = data(&server, &issued["ticket"]).await;
+        assert_eq!(download_frames(&mut client).await, b"payload");
+        let finish = json!({"streamId":issued["streamId"]});
+        c.error(
+            "fs.finishStream",
+            &peer.call("fs.finishStream", finish.clone()).await,
+            "fs.streamIncomplete",
+        );
+        if let Some(ack) = ack {
+            client.write_u8(ack).await.unwrap();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(
+            timeout(WAIT, client.read(&mut [0; 1]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        if ack.is_none() {
+            tokio::time::resume();
+        }
+        c.error(
+            "fs.finishStream",
+            &peer.call("fs.finishStream", finish.clone()).await,
+            "fs.streamIncomplete",
+        );
+        c.error(
+            "fs.finishStream",
+            &peer.call("fs.finishStream", finish).await,
+            "fs.streamNotFound",
+        );
+    }
+    peer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn download_abort_error_timeout_and_disconnect_release_worker_and_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = configured_host(&temp, None, |config| {
+        config.store.staging_ttl = Duration::from_millis(50);
+    });
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut check = Peer::connect(&server);
+    let mut c = Contract::new();
+    let worker_slots = server.0.blocking.available_permits();
+    let upload = json!({"spec":{"direction":"upload"}});
+    for (i, exit) in ["abort", "error", "timeout", "disconnect"]
+        .into_iter()
+        .enumerate()
+    {
+        let local = temp.path().join(exit);
+        std::fs::write(&local, vec![i as u8; 4 * 1024 * 1024]).unwrap();
+        let imported = check
+            .ok(&mut c, "fs.importPath", json!({"localPath":local}))
+            .await;
+        let target = json!({"kind":"cid","cid":imported["cid"]});
+        let mut owner = Peer::connect(&server);
+        let download = owner
+            .ok(
+                &mut c,
+                "fs.openStream",
+                json!({"spec":{"direction":"download","target":target}}),
+            )
+            .await;
+        let (mut client, transport) = tokio::io::duplex(64 * 1024);
+        let data_server = server.clone();
+        let worker = tokio::spawn(async move { data_server.serve_data(transport).await.unwrap() });
+        handshake(&mut client, &download["ticket"]).await;
+        let mut client = Some(client);
+        let finish = json!({"streamId":download["streamId"]});
+
+        sleep(Duration::from_millis(75)).await;
+        assert_eq!(
+            server.0.blocking.available_permits(),
+            worker_slots - 1,
+            "{exit}"
+        );
+        check.ok(&mut c, "system.gc", json!({})).await;
+        check.ok(&mut c, "fs.stat", json!({"target":target})).await;
+
+        let mut owner = Some(owner);
+        match exit {
+            "abort" => {
+                owner
+                    .as_mut()
+                    .unwrap()
+                    .ok(&mut c, "fs.abortStream", finish.clone())
+                    .await;
+            }
+            "error" => {
+                // Closing the data peer fails its blocked write without closing control.
+                drop(client.take());
+            }
+            "timeout" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                tokio::time::resume();
+            }
+            "disconnect" => owner.take().unwrap().close().await,
+            _ => unreachable!(),
+        }
+        timeout(WAIT, worker).await.unwrap().unwrap();
+        drop(client);
+        timeout(WAIT, async {
+            while server.0.blocking.available_permits() != worker_slots {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Some(peer) = owner.as_mut() {
+            c.error(
+                "fs.finishStream",
+                &peer.call("fs.finishStream", finish.clone()).await,
+                if exit == "abort" {
+                    "fs.streamNotFound"
+                } else {
+                    "fs.streamIncomplete"
+                },
+            );
+        }
+        check.ok(&mut c, "system.gc", json!({})).await;
+        c.error(
+            "fs.stat",
+            &check.call("fs.stat", json!({"target":target})).await,
+            "fs.notFound",
+        );
+        let next = owner.get_or_insert_with(|| Peer::connect(&server));
+        let mut slots = Vec::new();
+        for _ in 0..4 {
+            slots.push(next.ok(&mut c, "fs.openStream", upload.clone()).await);
+        }
+        c.error(
+            "fs.openStream",
+            &next.call("fs.openStream", upload.clone()).await,
+            "common.limitExceeded",
+        );
+        for slot in slots {
+            next.ok(
+                &mut c,
+                "fs.abortStream",
+                json!({"streamId":slot["streamId"]}),
+            )
+            .await;
+        }
+        if let Some(peer) = owner.take() {
+            peer.close().await;
+        }
+    }
+    check.close().await;
+    server.shutdown().await;
+    assert_eq!(server.0.blocking.available_permits(), worker_slots);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn authority_stalled_writer_times_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host(&temp, None);
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut writer = Peer::connect(&server);
+    let (client, remote) = tokio::io::duplex(1);
+    let listener = server.clone();
+    let mut slow = Peer {
+        io: BufReader::new(client),
+        id: 0,
+        task: tokio::spawn(async move { listener.serve_control(remote).await }),
+    };
+    let mut c = Contract::new();
+    slow.ok(
+        &mut c,
+        "events.subscribe",
+        json!({"subscription":{"kind":"authority"}}),
+    )
+    .await;
+    writer
+        .ok(
+            &mut c,
+            "fs.write",
+            json!({"root":"local","changes":[{"op":"mkdir","path":"/stall"}]}),
+        )
+        .await;
+    assert_eq!(
+        timeout(WAIT, slow.io.read_u8()).await.unwrap().unwrap(),
+        b'{'
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(
+        slow.task.await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    tokio::time::resume();
+    writer.ok(&mut c, "system.info", json!({})).await;
+    writer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn app_install_at_generation_ceiling_refuses_without_mutation() {
+    use ipab_core_store::{CommitRequest, ContentStore, StoreConfig};
+    use ipab_core_types::{Change, ContentPath, Target, WriteCondition};
+
+    let temp = tempfile::tempdir().unwrap();
+    let host0 = host(&temp, None);
+    let folder = temp.path().join("bundle");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join(".bundle.yaml"),
+        b"entry: entry.txt\ntype: type.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join("entry.txt"), b"fixture").unwrap();
+    std::fs::write(folder.join("type.yaml"), b"contentType: text/plain").unwrap();
+    let server = RpcServer::new(host0.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let mut c = Contract::new();
+    let imported = peer
+        .ok(&mut c, "fs.importPath", json!({"localPath":folder}))
+        .await;
+    peer.close().await;
+    server.shutdown().await;
+    drop(server);
+    host0.shutdown().await.unwrap();
+    drop(host0);
+
+    let meta = ContentPath::parse("/meta.json").unwrap();
+    {
+        let store = ContentStore::open(StoreConfig::new(temp.path().join("state").join("content")))
+            .unwrap();
+        let (root, mut reader) = store
+            .list_roots()
+            .unwrap()
+            .into_iter()
+            .find_map(|root| {
+                let target = Target::Root {
+                    root_id: root.root_id,
+                    path: meta.clone(),
+                };
+                let file = store.capture(&target).ok()?.open_file_reader(None).ok()?;
+                Some((root, file))
+            })
+            .unwrap();
+        let mut seed: Value = serde_json::from_reader(&mut reader).unwrap();
+        seed["next_generation"] = crate::MAX_SAFE.into();
+        let bytes = serde_json::to_vec(&seed).unwrap();
+        let receipt = store.upload_file(bytes.as_slice()).unwrap();
+        store
+            .commit(CommitRequest {
+                root_id: root.root_id,
+                expected_head_cid: Some(&root.head_cid),
+                changes: &[Change::Set {
+                    path: meta,
+                    cid: receipt.cid,
+                    condition: WriteCondition::Overwrite,
+                }],
+            })
+            .unwrap();
+    }
+    let restarted = host(&temp, None);
+    let server = RpcServer::new(restarted.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let target = json!({"kind":"root","root":"applications","path":"/"});
+    let before = peer.ok(&mut c, "fs.stat", json!({"target":target})).await;
+    c.error(
+        "app.install",
+        &peer
+            .call(
+                "app.install",
+                json!({"appId":"overflow","appCid":imported["cid"]}),
+            )
+            .await,
+        "app.generationExhausted",
+    );
+    assert_eq!(
+        peer.ok(&mut c, "fs.stat", json!({"target":target})).await,
+        before
+    );
+    assert_eq!(
+        peer.ok(&mut c, "app.list", json!({})).await["apps"],
+        json!([])
+    );
+    peer.close().await;
+    server.shutdown().await;
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn import_and_upload_project_limits_and_bad_graph_on_own_methods() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = configured_host(&temp, None, |config| {
+        config.store.block_budget_bytes = 16 * 1024
+    });
+    let mut config = RpcConfig::new("test-data".into());
+    config.max_import_bytes = 64 * 1024;
+    let server = RpcServer::new(host.clone(), config).unwrap();
+    let mut peer = Peer::connect(&server);
+    let c = Contract::new();
+    let file = temp.path().join("non-car");
+    std::fs::write(&file, b"not a CAR").unwrap();
+    c.error(
+        "fs.importPath",
+        &peer
+            .call("fs.importPath", json!({"localPath":file,"car":true}))
+            .await,
+        "fs.invalidGraph",
+    );
+    for (bytes, code) in [
+        (16 * 1024 + 1, "fs.storageFull"),
+        (64 * 1024 + 1, "common.limitExceeded"),
+    ] {
+        std::fs::write(&file, vec![0x72; bytes]).unwrap();
+        c.error(
+            "fs.importPath",
+            &peer.call("fs.importPath", json!({"localPath":file})).await,
+            code,
+        );
+    }
+    for (bytes, car, code) in [
+        (b"not a CAR".to_vec(), true, "fs.invalidGraph"),
+        (vec![0x37; 16 * 1024 + 1], false, "fs.storageFull"),
+    ] {
+        let issued = peer
+            .call(
+                "fs.openStream",
+                json!({"spec":{"direction":"upload","car":car}}),
+            )
+            .await;
+        let mut client = data(&server, &issued["result"]["ticket"]).await;
+        client.write_u32(bytes.len() as u32).await.unwrap();
+        client.write_all(&bytes).await.unwrap();
+        client.write_u32(0).await.unwrap();
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        c.error(
+            "fs.finishStream",
+            &peer
+                .call(
+                    "fs.finishStream",
+                    json!({"streamId":issued["result"]["streamId"]}),
+                )
+                .await,
+            code,
+        );
+    }
+    peer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_ticket_claim_has_one_winner() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = host(&temp, None);
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let mut c = Contract::new();
+    let issued = peer
+        .ok(
+            &mut c,
+            "fs.openStream",
+            json!({"spec":{"direction":"upload","declaredSizeBytes":0}}),
+        )
+        .await;
+    let mut header = b"IPAB\x01".to_vec();
+    header.extend(
+        URL_SAFE_NO_PAD
+            .decode(issued["ticket"].as_str().unwrap())
+            .unwrap(),
+    );
+    let attempt = || async {
+        let (mut client, transport) = tokio::io::duplex(64);
+        let server = server.clone();
+        let task = tokio::spawn(async move { server.serve_data(transport).await.unwrap() });
+        client.write_all(&header).await.unwrap();
+        let ack = timeout(WAIT, client.read_u8()).await.unwrap();
+        (client, task, ack)
+    };
+    let (left, right) = tokio::join!(attempt(), attempt());
+    let mut winners = 0;
+    for (mut client, task, ack) in [left, right] {
+        match ack {
+            Ok(0) => {
+                winners += 1;
+                upload(&mut client, b"").await;
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+            _ => panic!("unexpected handshake ACK"),
+        }
+        timeout(WAIT, task).await.unwrap().unwrap();
+    }
+    assert_eq!(winners, 1);
+    let result = peer
+        .ok(
+            &mut c,
+            "fs.finishStream",
+            json!({"streamId":issued["streamId"]}),
+        )
+        .await;
+    assert_eq!(result["sizeBytes"], 0);
     peer.close().await;
     server.shutdown().await;
     host.shutdown().await.unwrap();

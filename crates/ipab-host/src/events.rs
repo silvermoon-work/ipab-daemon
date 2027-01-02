@@ -197,7 +197,7 @@ impl Drop for Workers {
 }
 
 struct Shared {
-    ingress: ArrayQueue<Event>,
+    ingress: ArrayQueue<Ingress>,
     ingress_free: AtomicUsize,
     roots: OnceLock<[RootId; 3]>,
     token: AtomicU64,
@@ -212,7 +212,18 @@ struct State {
     current: u64,
     floor: u64,
     epoch: u64,
-    ring: VecDeque<Arc<Event>>,
+    ring: VecDeque<Published>,
+    root_tokens: [u64; 3],
+}
+
+struct Ingress {
+    event: Event,
+    token: Option<EventToken>,
+}
+
+struct Published {
+    event: Arc<Event>,
+    token: Option<EventToken>,
 }
 
 impl State {
@@ -241,7 +252,7 @@ impl Shared {
         self.fault.load(Ordering::Acquire)
     }
 
-    fn pop(&self) -> Option<Event> {
+    fn pop(&self) -> Option<Ingress> {
         let event = self.ingress.pop()?;
         self.ingress_free.fetch_add(1, Ordering::Release);
         Some(event)
@@ -288,6 +299,7 @@ impl EventBus {
                 floor: baseline,
                 epoch: 0,
                 ring: VecDeque::with_capacity(config.ring_capacity),
+                root_tokens: [0; 3],
             }),
             changed: changes,
             worker: OnceLock::new(),
@@ -356,6 +368,10 @@ impl EventBus {
 
     /// A full queue invalidates continuity; mutation producers never await publication.
     pub fn emit(&self, event: Event) {
+        self.enqueue(Ingress { event, token: None });
+    }
+
+    fn enqueue(&self, event: Ingress) {
         let shared = &self.shared;
         // Count slots being written or released too, so a producer cannot wait for a pop.
         if shared
@@ -374,7 +390,7 @@ impl EventBus {
         }
     }
 
-    fn sample(&self) -> Result<(u64, u64)> {
+    pub(crate) fn sample(&self) -> Result<(u64, u64)> {
         let first = self.shared.fault();
         let state = self.shared.state.lock().map_err(|_| Error::Io)?;
         if first != state.epoch || first != self.shared.fault() || first == u64::MAX {
@@ -385,6 +401,33 @@ impl EventBus {
 
     pub fn cursor(&self) -> Result<u64> {
         self.sample().map(|(cursor, _)| cursor)
+    }
+
+    pub(crate) async fn root_cursor(
+        &self,
+        root: RootName,
+        token: EventToken,
+        epoch: u64,
+    ) -> Result<u64> {
+        let mut changed = self.shared.changed.subscribe();
+        loop {
+            changed.borrow_and_update();
+            {
+                let state = self.shared.state.lock().map_err(|_| Error::Io)?;
+                if state.epoch != epoch || self.shared.fault() != epoch || token.0 == 0 {
+                    return Err(Error::Io);
+                }
+                if state.root_tokens[root as usize] >= token.0 {
+                    return state
+                        .ring
+                        .iter()
+                        .rposition(|entry| entry.token == Some(token))
+                        .map(|index| state.oldest() + index as u64)
+                        .ok_or(Error::Io);
+                }
+            }
+            changed.changed().await.map_err(|_| Error::Io)?;
+        }
     }
 
     pub fn snapshot<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<Snapshot<T>> {
@@ -461,7 +504,10 @@ impl RootEventHook for EventBus {
                 None
             };
             if let Some(root) = root {
-                self.emit(Event::Fs { root });
+                self.enqueue(Ingress {
+                    event: Event::Fs { root },
+                    token: Some(EventToken(previous + 1)),
+                });
             }
         }
         EventToken(previous + 1)
@@ -573,13 +619,19 @@ fn publish(
                 let Some(event) = shared.pop() else {
                     break;
                 };
-                batch.push(Arc::new(event));
+                batch.push(Published {
+                    event: Arc::new(event.event),
+                    token: event.token,
+                });
             }
             if !batch.is_empty() && shared.fault() == fault {
                 let Ok(mut state) = shared.state.lock() else {
                     return;
                 };
                 for event in batch.drain(..) {
+                    if let (Event::Fs { root }, Some(token)) = (&*event.event, event.token) {
+                        state.root_tokens[*root as usize] = token.0;
+                    }
                     if state.ring.len() == config.ring_capacity {
                         state.ring.pop_front();
                     }
@@ -660,7 +712,7 @@ impl AuthoritySubscription {
                 return None;
             }
             let cursor = self.next;
-            let event = Arc::clone(&state.ring[(cursor - state.oldest()) as usize]);
+            let event = Arc::clone(&state.ring[(cursor - state.oldest()) as usize].event);
             drop(state);
             self.next += 1;
             if self
@@ -761,6 +813,27 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<EventTopic>(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn root_receipt_cannot_cross_a_publication_gap() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let bus = EventBus::open(&dir.path().join("host.sqlite3"), EventConfig::default()).unwrap();
+        let (cursor, epoch) = bus.sample().unwrap();
+        let mut watcher = bus.subscribe(Some(cursor), None).unwrap();
+        bus.mark_gap();
+        assert!(matches!(
+            bus.root_cursor(RootName::Shared, EventToken(1), epoch)
+                .await,
+            Err(Error::Io)
+        ));
+        assert!(matches!(
+            next(&mut watcher).await,
+            AuthorityMessage::Resync {
+                reason: ResyncReason::GapDetected,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

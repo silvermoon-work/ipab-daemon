@@ -81,8 +81,18 @@ impl Response {
                     Err(error) => return Err(io::Error::other(error)),
                 }
             }
-            Ok(_) => error_frame(id, Domain::Io.into())?,
-            Err(fault) => error_frame(id, fault)?,
+            Ok(_) => return Err(io::Error::other("control result violates OpenRPC")),
+            Err(fault) => {
+                if let (Some(method), Some(code)) = (method, fault.domain_code()) {
+                    if !method.declares_error(code) {
+                        return Err(io::Error::other(format!(
+                            "{} produced undeclared error {code}",
+                            method.name()
+                        )));
+                    }
+                }
+                error_frame(id, fault)?
+            }
         };
         Ok(Self {
             bytes,
@@ -233,19 +243,32 @@ impl Control<'_> {
                         continue;
                     }
                     if calls.len() >= CALLS_PER_CONNECTION {
-                        let fault = if matches!(method, Method::Request | Method::Notify) {
-                            Domain::Backpressure
-                        } else {
-                            Domain::Limit
-                        };
-                        tx.try_send(Response::new(Some(&id), Some(method), Err(fault.into()))?)
-                            .map_err(|_| {
+                        if matches!(method, Method::Request | Method::Notify) {
+                            let response = Response::new(
+                                Some(&id),
+                                Some(method),
+                                Err(Domain::Backpressure.into()),
+                            )?;
+                            tx.try_send(response).map_err(|_| {
                                 io::Error::new(
                                     io::ErrorKind::WouldBlock,
                                     "control writer saturated",
                                 )
                             })?;
-                        continue;
+                            continue;
+                        }
+                        // A bound peer must remain able to deliver replies to pending relays.
+                        if bound {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "bound control connection saturated",
+                            ));
+                        }
+                        calls
+                            .join_next()
+                            .await
+                            .expect("nonempty task set")
+                            .map_err(io::Error::other)??;
                     }
                     let owner = self.owner;
                     let server = self.server.clone();
@@ -427,4 +450,78 @@ async fn put(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()>
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control writer stalled"))?
+}
+
+#[cfg(test)]
+#[test]
+fn response_writer_accepts_only_each_methods_frozen_domain_errors() {
+    let doc: Value = serde_json::from_str(wire::OPENRPC).unwrap();
+    for spec in doc["methods"].as_array().unwrap() {
+        if spec["x-direction"] != "client-to-server" {
+            continue;
+        }
+        let method = Method::call(spec["name"].as_str().unwrap()).unwrap();
+        let expected: Vec<_> = spec["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|reference| {
+                doc.pointer(
+                    reference["$ref"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix('#')
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut tested = 0;
+        for &domain in crate::error::DOMAINS {
+            let fault = Fault::from(domain);
+            let reply = Response::new(
+                Some(&RequestId::Integer(1)),
+                Some(method),
+                Err(fault.clone()),
+            );
+            if let Some(error) = expected
+                .iter()
+                .find(|entry| entry["data"]["code"] == fault.domain_code().unwrap())
+            {
+                let frame: Value = serde_json::from_slice(&reply.unwrap().bytes).unwrap();
+                assert_eq!(frame["id"], 1);
+                assert_eq!(frame["error"]["code"], error["code"]);
+                assert_eq!(frame["error"]["data"], error["data"]);
+                tested += 1;
+            } else {
+                assert!(reply.is_err(), "{}: {:?}", method.name(), domain);
+            }
+        }
+        assert_eq!(tested, expected.len(), "{}", method.name());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn oversized_outbound_frame_never_writes_a_prefix() {
+    use tokio::io::AsyncReadExt;
+
+    let mut frame = json!({"jsonrpc":"2.0","id":"\"é","result":""});
+    let overhead = serde_json::to_vec(&frame).unwrap().len() + 1;
+    let (mut client, mut writer) = tokio::io::duplex(4096);
+    frame["result"] = "x".repeat(MAX_FRAME - overhead).into();
+    let read = async {
+        let mut bytes = vec![0; MAX_FRAME];
+        client.read_exact(&mut bytes).await.unwrap();
+        bytes
+    };
+    let (result, bytes) = tokio::join!(put_value(&mut writer, &frame, MAX_FRAME), read);
+    result.unwrap();
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), frame);
+
+    frame["result"] = "x".repeat(MAX_FRAME - overhead + 1).into();
+    assert!(put_value(&mut writer, &frame, MAX_FRAME).await.is_err());
+    drop(writer);
+    assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
 }

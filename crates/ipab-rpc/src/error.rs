@@ -77,6 +77,10 @@ impl Fault {
     pub(crate) const METHOD: Self = Self::standard(-32601, "Method not found");
     pub(crate) const PARAMS: Self = Self::standard(-32602, "Invalid params");
 
+    pub(crate) fn domain_code(&self) -> Option<&'static str> {
+        self.data.as_ref().map(|data| data.code)
+    }
+
     const fn standard(code: i32, message: &'static str) -> Self {
         Self {
             code,

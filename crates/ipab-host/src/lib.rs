@@ -38,10 +38,7 @@ use serde::Serialize;
 use std::{
     fs,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, OnceLock,
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{runtime::Handle, task::JoinHandle};
@@ -144,16 +141,14 @@ impl HostConfig {
 
 #[derive(Default)]
 struct StoreHook {
-    initial: AtomicU64,
     bus: OnceLock<events::EventBus>,
 }
 
 impl RootEventHook for StoreHook {
     fn on_root_event(&self, event: &RootEvent) -> EventToken {
-        if let Some(bus) = self.bus.get() {
-            bus.on_root_event(event);
-        }
-        EventToken(self.initial.fetch_add(1, Ordering::Relaxed) + 1)
+        self.bus
+            .get()
+            .map_or(EventToken(0), |bus| bus.on_root_event(event))
     }
 }
 

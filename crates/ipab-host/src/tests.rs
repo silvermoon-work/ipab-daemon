@@ -37,6 +37,25 @@ fn set(destination: &str, cid: Cid, condition: WriteCondition) -> Change {
     }
 }
 
+#[test]
+fn framed_page_accepts_exact_budget_and_rejects_unpageable_first_item() {
+    const MAX: usize = 7 * 512 * 1024;
+    let mut envelope = serde_json::json!({
+        "jsonrpc":"2.0","id":"\"é","result":{"cursor":9007199254740991_u64,"entries":[]}
+    });
+    let empty = crate::encoded_size(&envelope).unwrap() + 1;
+    let budget = crate::PageBudget::framed(MAX, empty).unwrap();
+    let exact = "x".repeat(MAX - empty - 2);
+    let page = crate::paginate("budget", Some(500), None, vec![exact.clone()], budget).unwrap();
+    assert!(page.next_page_cursor.is_none());
+    envelope["result"]["entries"] = serde_json::json!(page.entries);
+    assert_eq!(crate::encoded_size(&envelope).unwrap() + 1, MAX);
+    assert!(matches!(
+        crate::paginate("budget", Some(500), None, vec![exact + "x"], budget),
+        Err(Error::Limit)
+    ));
+}
+
 pub(crate) async fn make_bundle(host: &Host) -> Cid {
     let connection = host.open_connection().unwrap();
     let mut changes = Vec::new();

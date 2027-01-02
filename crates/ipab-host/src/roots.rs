@@ -374,6 +374,29 @@ impl Host {
         .await
     }
 
+    /// Wait for the changed Root's exact published event outside the commit gates.
+    pub async fn write_with_cursor(
+        &self,
+        connection: Connection,
+        root: WritableRoot,
+        expected: Option<Cid>,
+        changes: Vec<Change>,
+    ) -> Result<Snapshot<CommitOutcome>> {
+        let (_, epoch) = self.0.events.sample()?;
+        let value = self.write(connection, root, expected, changes).await?;
+        let cursor = match value.event_token() {
+            Some(token) => self.0.events.root_cursor(root.into(), token, epoch).await?,
+            None => {
+                let (cursor, current_epoch) = self.0.events.sample()?;
+                if epoch != current_epoch {
+                    return Err(Error::Io);
+                }
+                cursor
+            }
+        };
+        Ok(Snapshot { cursor, value })
+    }
+
     fn write_sync(
         &self,
         connection: Connection,

@@ -10,8 +10,8 @@ use crate::{
 use ipab_core_store::GcOptions;
 use ipab_core_types::{DirEntry, Manifest, NodeDetails};
 use ipab_host::{
-    AuthorityReceiver, Connection, InstanceKind, PageBudget, RegistryPut, Reuse, ServicePut,
-    StartOptions, WritableRoot,
+    AuthorityReceiver, Connection, Error as HostError, InstanceKind, PageBudget, RegistryPut,
+    Reuse, ServicePut, StartOptions, WritableRoot,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -113,15 +113,12 @@ impl Server {
                     _ => unreachable!("validated writable root"),
                 };
                 let expected = p.get("expectedHeadCid").map(cid).transpose()?;
-                let outcome = host
-                    .write(connection, root, expected, wire::changes(&p["changes"])?)
+                let written = host
+                    .write_with_cursor(connection, root, expected, wire::changes(&p["changes"])?)
                     .await?;
-                let cursor = match outcome.event_token() {
-                    Some(token) => token.0,
-                    None => host.cursor()?,
-                };
+                let outcome = written.value;
                 json!({
-                    "cursor":cursor, "changed":outcome.changed(),
+                    "cursor":written.cursor, "changed":outcome.changed(),
                     "previousHeadCid":outcome.previous_head_cid().as_str(),"headCid":outcome.head_cid().as_str()
                 })
             }
@@ -344,8 +341,8 @@ impl Server {
                 }
                 result
             }
-            Request => json!(
-                host.instance_request(
+            Request => json!(host
+                .instance_request(
                     connection,
                     instance_id()?,
                     text(&p["method"]).into(),
@@ -353,15 +350,16 @@ impl Server {
                     id.into(),
                     p["timeoutMs"].as_u64(),
                 )
-                .await?
-            ),
+                .await
+                .map_err(relay_fault)?),
             Notify => {
                 host.instance_notify(
                     connection,
                     instance_id()?,
                     text(&p["method"]).into(),
                     p.get("params").cloned(),
-                )?;
+                )
+                .map_err(relay_fault)?;
                 json!({"accepted":true})
             }
             Subscribe => {
@@ -396,12 +394,23 @@ impl Server {
                     connection,
                     text(&p["name"]).into(),
                     p.get("payload").cloned(),
-                )?;
+                )
+                .map_err(|error| match error {
+                    HostError::Uninstalling => Domain::Forbidden.into(),
+                    other => Fault::from(other),
+                })?;
                 json!({"accepted":true})
             }
             Hello | Message | Event | Resync => unreachable!("not a dispatched call"),
         };
         Ok(value.into())
+    }
+}
+
+fn relay_fault(error: HostError) -> Fault {
+    match error {
+        HostError::Uninstalling => Domain::Stopped.into(),
+        other => other.into(),
     }
 }
 

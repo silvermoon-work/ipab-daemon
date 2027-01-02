@@ -55,7 +55,7 @@ enum Phase {
         work: Work,
     },
     Active,
-    Ack,
+    SendingUploadAck,
     Ready {
         value: Completed,
         expires: Instant,
@@ -168,11 +168,11 @@ impl Transfers {
                         };
                         return Ok(value);
                     }
-                    Phase::Ack => transfer.changed.subscribe(),
+                    Phase::SendingUploadAck => transfer.changed.subscribe(),
                     _ => return Err(Domain::StreamIncomplete.into()),
                 }
             };
-            // ACK on a different connection can be in flight ahead of finish.
+            // Upload completion is published immediately after sending its ACK.
             let _ = changed.changed().await;
         }
     }
@@ -194,14 +194,14 @@ impl Transfers {
         Some((owner, id, work, transfer.cancel.clone()))
     }
 
-    fn awaiting_ack(&self, owner: Connection, id: StreamId) -> Result<()> {
+    fn sending_upload_ack(&self, owner: Connection, id: StreamId) -> Result<()> {
         let mut table = self.table();
         let transfer = table
             .owners
             .get_mut(&owner)
             .and_then(|o| o.entries.get_mut(&id))
             .ok_or(Domain::StreamNotFound)?;
-        transfer.phase = Phase::Ack;
+        transfer.phase = Phase::SendingUploadAck;
         Ok(())
     }
 
@@ -252,7 +252,10 @@ impl Drop for Active<'_> {
             .get(&self.owner)
             .and_then(|o| o.entries.get(&self.id))
             .is_some_and(|stream| {
-                matches!(stream.phase, Phase::Active | Phase::Ack | Phase::Preparing)
+                matches!(
+                    stream.phase,
+                    Phase::Active | Phase::SendingUploadAck | Phase::Preparing
+                )
             })
         {
             table.remove(self.owner, self.id);
@@ -468,7 +471,7 @@ impl Active<'_> {
                         }
                     }
                 };
-                self.transfers.awaiting_ack(self.owner, self.id)?;
+                self.transfers.sending_upload_ack(self.owner, self.id)?;
                 send(io, &[0]).await?;
                 Ok(Completed::Upload(prepared))
             }
@@ -481,7 +484,8 @@ impl Active<'_> {
                 let produce = server.blocking(move || {
                     let mut writer = DownloadWriter {
                         tx,
-                        remaining: max,
+                        total: 0,
+                        max,
                         exceeded: false,
                     };
                     let result = match download {
@@ -508,7 +512,6 @@ impl Active<'_> {
                     Ok(())
                 };
                 tokio::try_join!(send_frames, produce)?;
-                self.transfers.awaiting_ack(self.owner, self.id)?;
                 send(io, &[0; 4]).await?;
                 let mut ack = [0; 1];
                 receive(io, &mut ack).await?;
@@ -600,13 +603,10 @@ async fn receive_upload(
                 .map_err(|_| Domain::StreamIncomplete)?;
             return Ok(());
         }
-        total = total
-            .checked_add(size as u64)
-            .filter(|&bytes| bytes <= max)
-            .ok_or(Domain::Limit)?;
         if size > MAX_STREAM_FRAME {
             return Err(Domain::Limit.into());
         }
+        total = stream_total(total, size, max).ok_or(Domain::Limit)?;
         if declared.is_some_and(|bytes| total > bytes) {
             return Err(Domain::StreamIncomplete.into());
         }
@@ -617,6 +617,12 @@ async fn receive_upload(
         receive(io, &mut data).await?;
         slot.send(Chunk::Data(data));
     }
+}
+
+fn stream_total(total: u64, chunk: usize, max: u64) -> Option<u64> {
+    total
+        .checked_add(chunk as u64)
+        .filter(|&bytes| bytes <= max)
 }
 
 struct UploadReader {
@@ -654,14 +660,15 @@ impl Read for UploadReader {
 
 struct DownloadWriter {
     tx: mpsc::Sender<Vec<u8>>,
-    remaining: u64,
+    total: u64,
+    max: u64,
     exceeded: bool,
 }
 
 impl Write for DownloadWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let count = buf.len().min(MAX_STREAM_FRAME);
-        self.remaining = self.remaining.checked_sub(count as u64).ok_or_else(|| {
+        let total = stream_total(self.total, count, self.max).ok_or_else(|| {
             self.exceeded = true;
             io::Error::other("stream limit")
         })?;
@@ -670,10 +677,101 @@ impl Write for DownloadWriter {
                 .blocking_send(buf[..count].to_vec())
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
         }
+        self.total = total;
         Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::ReadBuf;
+
+    #[tokio::test]
+    async fn upload_stops_reading_before_unreserved_payload_and_resumes() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        struct Input<'a> {
+            bytes: &'a [u8],
+            read: &'a std::cell::Cell<usize>,
+        }
+        impl AsyncRead for Input<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let size = out.remaining().min(self.bytes.len());
+                out.put_slice(&self.bytes[..size]);
+                self.bytes = &self.bytes[size..];
+                self.read.set(self.read.get() + size);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let read = std::cell::Cell::new(0);
+        let mut input = Input {
+            bytes: b"\0\0\0\x03abc\0\0\0\x03def\0\0\0\0",
+            read: &read,
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let receive = receive_upload(&mut input, tx, 6, Some(6));
+        tokio::pin!(receive);
+        assert!(futures_util::poll!(&mut receive).is_pending());
+        assert_eq!(read.get(), 11, "only the first payload and next header fit");
+        let consume = tokio::task::spawn_blocking(move || {
+            let mut reader = UploadReader {
+                rx,
+                current: io::Cursor::new(Vec::new()),
+                ended: false,
+            };
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        receive.await.unwrap();
+        assert_eq!(read.get(), 18);
+        assert_eq!(consume.await.unwrap(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn download_production_waits_for_one_slot_and_counts_past_u32() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (produced, mut count) = mpsc::unbounded_channel();
+        let (attempt, blocked) = tokio::sync::oneshot::channel();
+        let max = u32::MAX as u64 + 2;
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut writer = DownloadWriter {
+                tx,
+                total: u32::MAX.into(),
+                max,
+                exceeded: false,
+            };
+            writer.write_all(b"a").unwrap();
+            produced.send(writer.total).unwrap();
+            attempt.send(()).unwrap();
+            writer.write_all(b"b").unwrap();
+            produced.send(writer.total).unwrap();
+            assert!(writer.write_all(b"c").is_err());
+            assert!(writer.exceeded);
+        });
+        assert_eq!(count.recv().await, Some(max - 1));
+        blocked.await.unwrap();
+        assert!(timeout(Duration::from_millis(20), count.recv())
+            .await
+            .is_err());
+        assert_eq!(rx.recv().await.unwrap(), b"a");
+        assert_eq!(count.recv().await, Some(max));
+        assert_eq!(rx.recv().await.unwrap(), b"b");
+        worker.await.unwrap();
+        assert_eq!(rx.recv().await, None);
+        assert_eq!(stream_total(u64::MAX, 1, u64::MAX), None);
     }
 }

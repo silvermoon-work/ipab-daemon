@@ -142,6 +142,16 @@ impl Method {
         matches_schema(value, &METHODS[self.name()].1["result"]["schema"])
     }
 
+    pub(crate) fn declares_error(self, code: &str) -> bool {
+        METHODS[self.name()].1["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error["$ref"].as_str()?.strip_prefix('#'))
+            .filter_map(|pointer| CONTRACT.pointer(pointer))
+            .any(|error| error["data"]["code"] == code)
+    }
+
     fn overlong_path(self, params: &Value) -> bool {
         let path = |value: &Value| value.as_str().is_some_and(|s| s.len() > 4096);
         match self {
@@ -271,6 +281,11 @@ fn path(value: &Value) -> Result<ContentPath> {
 }
 
 pub(crate) fn target(value: &Value) -> Result<HostTarget> {
+    parse_target(value, Domain::InvalidPath.into())
+}
+
+fn parse_target(value: &Value, invalid_path: Fault) -> Result<HostTarget> {
+    let path = |value| ContentPath::parse(text(value)).map_err(|_| invalid_path.clone());
     match text(&value["kind"]) {
         "root" => Ok(HostTarget::Root {
             root: match text(&value["root"]) {
@@ -358,10 +373,10 @@ pub(crate) fn stream(value: &Value) -> Result<StreamSpec> {
             declared: value["declaredSizeBytes"].as_u64(),
         },
         "download" if flag(&value["car"]) => StreamSpec::Car {
-            target: target(&value["target"])?,
+            target: parse_target(&value["target"], Fault::PARAMS)?,
         },
         "download" => StreamSpec::File {
-            target: target(&value["target"])?,
+            target: parse_target(&value["target"], Fault::PARAMS)?,
             range: value
                 .get("range")
                 .map(|range| {
@@ -383,10 +398,13 @@ pub(crate) fn launch(value: &Value) -> Result<LaunchTarget> {
     Ok(if value["kind"] == "app" {
         LaunchTarget::App {
             app_id: text(&value["appId"]).into(),
-            target: value.get("target").map(target).transpose()?,
+            target: value
+                .get("target")
+                .map(|target| parse_target(target, Fault::PARAMS))
+                .transpose()?,
         }
     } else {
-        LaunchTarget::Target(target(&value["target"])?)
+        LaunchTarget::Target(parse_target(&value["target"], Fault::PARAMS)?)
     })
 }
 
@@ -394,7 +412,7 @@ pub(crate) fn query(value: &Value) -> Result<RegistryQuery> {
     Ok(if value["kind"] == "tid" {
         RegistryQuery::Tid(cid(&value["artifactTid"])?)
     } else {
-        RegistryQuery::Target(target(&value["target"])?)
+        RegistryQuery::Target(parse_target(&value["target"], Fault::PARAMS)?)
     })
 }
 
