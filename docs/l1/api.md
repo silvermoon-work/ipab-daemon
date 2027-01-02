@@ -39,7 +39,7 @@ L1 不在本地拆分多套角色 Socket，亦取消 stdio JSON-RPC 与公开 `P
 |---|---|---|
 | RPC 方法 | `domain.lowerCamelCase` | `fs.stat`、`service.enable`、`instance.start`、`events.publish` |
 | JSON 字段 | `lowerCamelCase` | `installGeneration`、`nextPageCursor`、`idleTimeoutMs` |
-| JSON 枚举值与 `details.kind` | `lowerCamelCase` | `onDemand`、`circuitOpen`、`bufferOverflow`、`revisionMismatch` |
+| JSON 枚举值与 `details.kind` | `lowerCamelCase` | `onDemand`、`bufferOverflow`、`revisionMismatch` |
 | 领域错误码 | `domain.lowerCamelCase` | `common.conflict`、`common.limitExceeded`、`app.alreadyInstalled` |
 | Schema 类型 | `UpperCamelCase` | `Target`、`NodeDetails`、`ServiceInfo`、`InstanceInfo` |
 
@@ -103,7 +103,7 @@ type LaunchTarget =
 
 type ServiceRuntime =
   | { state: "stopped" }
-  | { state: "circuitOpen" }
+  | { state: "failed" }
   | { state: "starting" | "running" | "stopping"; activeInstanceId: string };
 
 type AuthorityTopicFilter =
@@ -209,7 +209,7 @@ interface ApplicationError {
 | `instance.relayTimeout` | `-32054` | `instance.request` 等待实例响应超时或实例退出 |
 | `instance.backpressure` | `-32055` | 该连接或目标实例在途并发数或出站队列达到预算上限 |
 | `service.notFound` | `-32060` | 指定 `serviceId` 不存在 |
-| `service.circuitOpen` | `-32061` | Service 因连续异常退出处于熔断态（须在 `service.enable` 传 `resetCircuit: true` 恢复） |
+| `service.failed` | `-32061` | Service 因连续异常退出处于熔断态（须在 `service.enable` 传 `resetFailure: true` 恢复） |
 | `service.invalidState` | `-32062` | 非法 Service 状态转换（如 `deleting` 期间操作或存在未收敛实例时跨 App 重绑定） |
 | `events.resyncRequired` | `-32070` | 权威事件订阅游标已过期/重启失效、游标超前、存在缓冲缺口或慢消费者触发背压 |
 | `events.rateLimited` | `-32071` | `events.publish` 触发每实例独立限流（`retryable: true`） |
@@ -373,7 +373,7 @@ interface ServiceInfo {
   installGeneration: number;
   appArgs: string[];
   enabled: boolean;                           // 统一开关（true=立即运行+保活+重启自启；false=停止并禁自启；首次创建默认 false）
-  runtime: ServiceRuntime;                    // 强判别运行态：stopped / circuitOpen 绝不带 activeInstanceId，活跃态必带 activeInstanceId
+  runtime: ServiceRuntime;                    // 强判别运行态：stopped / failed 绝不带 activeInstanceId，活跃态必带 activeInstanceId
   consecutiveFailures: number;
   lastExitReason?: string;
   rev: number;
@@ -382,18 +382,18 @@ interface ServiceInfo {
 
 **Service 开关状态机与单实例契约**：
 1. 单实例约束覆盖 `starting` / `running` / `stopping` 全阶段：**旧实例尚未交付唯一 `on_exit` 前，绝不启动替代实例**；
-2. **`enabled` 单一开关语义**：`service.enable` 将 `enabled` 置为 `true`（立即拉起或在旧实例 `stopping` 收敛后拉起，后续异常退避保活，Daemon 重启后自动拉起）；`service.disable` 将 `enabled` 置为 `false` 并受理停止运行中实例；进入 `circuitOpen` 熔断态或调用单次 `instance.stop` 均**不改变 `enabled`**；
+2. **`enabled` 单一开关语义**：`service.enable` 将 `enabled` 置为 `true`（立即拉起或在旧实例 `stopping` 收敛后拉起，后续异常退避保活，Daemon 重启后自动拉起）；`service.disable` 将 `enabled` 置为 `false` 并受理停止运行中实例；进入 `failed` 熔断态或调用单次 `instance.stop` 均**不改变 `enabled`**；
 3. **`service.set` 统一完整替换（PUT）与跨 App 约束**：
    - **与 `registry.set` 完全一致的 PUT 省略语义**：提供即设置，省略即清空或使用声明默认值（`title`/`description` 省略即清除，`appArgs` 省略即 `[]`，`enabled` 省略即 `false`），**全协议不存在“省略保原值”的隐晦 PATCH 行为**；`expectedRev` 省略时不校验，提供时记录不存在返 `common.notFound`、不匹配返 `common.conflict`；
    - **禁止运行期跨 App 重绑定**：当 Service 存在尚未收敛的实例登记项时，禁止修改 `(appId, installGeneration)`（违者返 `service.invalidState`，须先 `service.disable` 并等待实例完全收敛后再换绑）；`title` / `description` / `appArgs` 允许在线修改（启动参数在下次重启生效）；
-4. 失败计数与退避重启：异常退出递增 `consecutiveFailures` 并按退避调度重启（超阈值进入 `circuitOpen`）；`service.disable` / `instance.stop` 主动触发的停止不计入异常失败；自然零退出按 `enabled == true` 重启；退避重启前均重验未处于 `deleting`、当前 `rev`、`enabled == true`、`(appId, installGeneration)` 有效且非 `circuitOpen`；
+4. 失败计数与退避重启：异常退出递增 `consecutiveFailures` 并按退避调度重启（超阈值进入 `failed`）；`service.disable` / `instance.stop` 主动触发的停止不计入异常失败；自然零退出按 `enabled == true` 重启；退避重启前均重验未处于 `deleting`、当前 `rev`、`enabled == true`、`(appId, installGeneration)` 有效且非 `failed`；
 5. **`service.delete` 不可逆删除契约**：在线性化点置不可逆内部 `deleting` 标记（优先于普通 `stopping` 重启规则）、取消在途退避任务并置 `enabled = false`；清理收敛前拒绝一切 `enable`、`set` 与同名重建（返 `service.invalidState`）；等待登记项收敛至三类终态之一后删除配置。
 
 - **`service.list`**：入参 `{ pageCursor?: string, limit?: number }` → `{ cursor: number, services: ServiceInfo[], nextPageCursor?: string }`
 - **`service.get`**：入参 `{ serviceId: string }` → `{ cursor: number, service: ServiceInfo }`（日志统一经 `instance.get(activeInstanceId, { includeLogs: true })` 查询）
 - **`service.set`**：入参 `{ serviceId: string, title?: string, description?: string, appId: string, appArgs?: string[], enabled?: boolean, expectedRev?: number }` → 配置部分 JSON 编码 `<= 48 KiB`，经 `AppGate` 校验绑定 `(appId, installGeneration)`，返 `{ service: ServiceInfo, cursor: number }`
 - **`service.delete`**：入参 `{ serviceId: string }` → 返 `{ cursor: number }`
-- **`service.enable`**：入参 `{ serviceId: string, resetCircuit?: boolean }`（`resetCircuit` 默认 `false`）→ 置 `enabled = true` 并拉起，返 `{ service: ServiceInfo, cursor: number }`
+- **`service.enable`**：入参 `{ serviceId: string, resetFailure?: boolean }`（`resetFailure` 默认 `false`）→ 置 `enabled = true` 并拉起，返 `{ service: ServiceInfo, cursor: number }`
 - **`service.disable`**：入参 `{ serviceId: string, mode?: StopMode }`（`mode` 默认 `{ kind: "graceful", timeoutMs: 5000 }`）→ 置 `enabled = false` 并受理停止，返 `{ service: ServiceInfo, cursor: number }`
 
 ---

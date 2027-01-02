@@ -115,7 +115,7 @@ IPAB 是一个面向 **单一 Owner 及其多台受信任设备 + 本地协作 A
    - 打开目标时若未显式指定 `app_id`，直接按目标的 L0 `tid` 查 `Registry` 解析默认 App（L1 不做任何高阶包解壳）。
 2. **`Service`（常驻开关规则，类 `systemd` unit）**：
    - 持久化声明 `(service_id, title?, description?, app_id, install_generation, app_args, enabled)`；
-   - **`enabled: boolean` 统一表达持续运行意愿**（`service.enable` 开启后立即运行、异常退避保活、Daemon 重启自启；`service.disable` 停止并禁自启；熔断态 `circuitOpen` 与单次 `instance.stop` 均不改变 `enabled` 开关）；
+   - **`enabled: boolean` 统一表达持续运行意愿**（`service.enable` 开启后立即运行、异常退避保活、Daemon 重启自启；`service.disable` 停止并禁自启；故障停摆态 `failed` 与单次 `instance.stop` 均不改变 `enabled` 开关）；
    - 同一 `service_id` 单实例约束；拉起之后在运行态就是标准的受管 `Instance`。
 
 ---

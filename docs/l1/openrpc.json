@@ -1630,7 +1630,7 @@
           }
         },
         {
-          "name": "resetCircuit",
+          "name": "resetFailure",
           "required": false,
           "schema": {
             "type": "boolean",
@@ -1665,7 +1665,7 @@
           "$ref": "#/components/errors/ServiceNotFound"
         },
         {
-          "$ref": "#/components/errors/ServiceCircuitOpen"
+          "$ref": "#/components/errors/ServiceFailed"
         },
         {
           "$ref": "#/components/errors/ServiceInvalidState"
@@ -3303,7 +3303,7 @@
               "state": {
                 "enum": [
                   "stopped",
-                  "circuitOpen"
+                  "failed"
                 ]
               }
             }
@@ -3867,11 +3867,11 @@
           "retryable": false
         }
       },
-      "ServiceCircuitOpen": {
+      "ServiceFailed": {
         "code": -32061,
-        "message": "Service 因连续异常退出处于熔断态（须在 service.enable 传 resetCircuit=true 恢复）",
+        "message": "Service 因连续异常退出处于熔断态（须在 service.enable 传 resetFailure=true 恢复）",
         "data": {
-          "code": "service.circuitOpen",
+          "code": "service.failed",
           "retryable": false
         }
       },
