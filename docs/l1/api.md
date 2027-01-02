@@ -191,7 +191,7 @@ interface ApplicationError {
 | `fs.notFound` | `-32010` | 内容路径、Root 或 CID 不存在（映射 L0 `StoreError::NotFound`） |
 | `fs.pathConflict` | `-32012` | 路径类型冲突（映射 L0 `PathConflict`，如在文件路径下 `mkdir` 或移入自身子树） |
 | `fs.invalidPath` | `-32013` | 路径不规范、含 `..`/NUL 或涉及符号链接/重解析点 |
-| `fs.invalidRange` | `-32014` | `fs.openStream` 下载区间非法（如 `start > endInclusive`、超出文件长度或对 `car: true` 传 `range`） |
+| `fs.invalidRange` | `-32014` | `fs.openStream` 非 CAR 单文件下载区间语义非法（如 `start > endInclusive` 或超出文件长度；`car: true` 携带 `range` 属 Schema 违规，返 `-32602`） |
 | `fs.invalidGraph` | `-32015` | 非法 UnixFS / CAR / `.bundle.yaml` 图结构 |
 | `fs.storageFull` | `-32016` | 超出 L0 `block_budget_bytes`（映射 L0 `StoreError::StorageFull`） |
 | `fs.targetExists` | `-32021` | `exportPath` 目标文件已存在且 `overwrite == false` |

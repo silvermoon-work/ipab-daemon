@@ -3725,7 +3725,7 @@
       },
       "FsInvalidRange": {
         "code": -32014,
-        "message": "fs.openStream 下载区间非法、超出文件长度或对 car=true 传 range",
+        "message": "fs.openStream 非 CAR 单文件下载区间语义非法（如 start > endInclusive 或超出文件长度；car=true 传 range 属 Schema 违规，返 -32602）",
         "data": {
           "code": "fs.invalidRange",
           "retryable": false
