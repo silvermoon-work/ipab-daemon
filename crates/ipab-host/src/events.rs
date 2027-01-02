@@ -14,7 +14,7 @@ use ipab_core_store::{EventToken, RootEvent, RootEventHook};
 use ipab_core_types::{Cid, InstanceId, RootId};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize, Serializer};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{Error, Result, RootName, Snapshot};
 
@@ -197,7 +197,7 @@ impl Drop for Workers {
 }
 
 struct Shared {
-    ingress: ArrayQueue<Event>,
+    ingress: ArrayQueue<Ingress>,
     ingress_free: AtomicUsize,
     roots: OnceLock<[RootId; 3]>,
     token: AtomicU64,
@@ -213,6 +213,16 @@ struct State {
     floor: u64,
     epoch: u64,
     ring: VecDeque<Arc<Event>>,
+}
+
+struct Ingress {
+    event: Event,
+    receipt: Option<PublicationReceipt>,
+}
+
+pub(crate) struct PublicationReceipt {
+    pub epoch: u64,
+    pub cursor: oneshot::Sender<u64>,
 }
 
 impl State {
@@ -241,7 +251,7 @@ impl Shared {
         self.fault.load(Ordering::Acquire)
     }
 
-    fn pop(&self) -> Option<Event> {
+    fn pop(&self) -> Option<Ingress> {
         let event = self.ingress.pop()?;
         self.ingress_free.fetch_add(1, Ordering::Release);
         Some(event)
@@ -356,6 +366,13 @@ impl EventBus {
 
     /// A full queue invalidates continuity; mutation producers never await publication.
     pub fn emit(&self, event: Event) {
+        self.enqueue(Ingress {
+            event,
+            receipt: None,
+        });
+    }
+
+    fn enqueue(&self, event: Ingress) {
         let shared = &self.shared;
         // Count slots being written or released too, so a producer cannot wait for a pop.
         if shared
@@ -374,7 +391,7 @@ impl EventBus {
         }
     }
 
-    fn sample(&self) -> Result<(u64, u64)> {
+    pub(crate) fn sample(&self) -> Result<(u64, u64)> {
         let first = self.shared.fault();
         let state = self.shared.state.lock().map_err(|_| Error::Io)?;
         if first != state.epoch || first != self.shared.fault() || first == u64::MAX {
@@ -387,9 +404,36 @@ impl EventBus {
         self.sample().map(|(cursor, _)| cursor)
     }
 
+    pub(crate) async fn await_publication(
+        &self,
+        epoch: u64,
+        mut receipt: oneshot::Receiver<u64>,
+    ) -> Result<u64> {
+        let mut changed = self.shared.changed.subscribe();
+        loop {
+            if self.shared.fault() != epoch {
+                return Err(Error::Io);
+            }
+            tokio::select! {
+                result = &mut receipt => {
+                    let cursor = result.map_err(|_| Error::Io)?;
+                    return (self.shared.fault() == epoch).then_some(cursor).ok_or(Error::Io);
+                }
+                result = changed.changed() => result.map_err(|_| Error::Io)?,
+            }
+        }
+    }
+
     pub fn snapshot<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<Snapshot<T>> {
+        self.snapshot_at(|_| read())
+    }
+
+    pub(crate) fn snapshot_at<T>(
+        &self,
+        read: impl FnOnce(u64) -> Result<T>,
+    ) -> Result<Snapshot<T>> {
         let (cursor, epoch) = self.sample()?;
-        let value = read()?;
+        let value = read(cursor)?;
         if self.shared.fault() != epoch {
             return Err(Error::Io);
         }
@@ -427,6 +471,16 @@ impl EventBus {
 
 impl RootEventHook for EventBus {
     fn on_root_event(&self, event: &RootEvent) -> EventToken {
+        self.enqueue_root(event, None)
+    }
+}
+
+impl EventBus {
+    pub(crate) fn enqueue_root(
+        &self,
+        event: &RootEvent,
+        receipt: Option<PublicationReceipt>,
+    ) -> EventToken {
         let Ok(previous) =
             self.shared
                 .token
@@ -454,7 +508,10 @@ impl RootEventHook for EventBus {
                 None
             };
             if let Some(root) = root {
-                self.emit(Event::Fs { root });
+                self.enqueue(Ingress {
+                    event: Event::Fs { root },
+                    receipt,
+                });
             }
         }
         EventToken(previous + 1)
@@ -566,19 +623,24 @@ fn publish(
                 let Some(event) = shared.pop() else {
                     break;
                 };
-                batch.push(Arc::new(event));
+                batch.push(event);
             }
             if !batch.is_empty() && shared.fault() == fault {
                 let Ok(mut state) = shared.state.lock() else {
                     return;
                 };
-                for event in batch.drain(..) {
+                for Ingress { event, receipt } in batch.drain(..) {
                     if state.ring.len() == config.ring_capacity {
                         state.ring.pop_front();
                     }
-                    state.ring.push_back(event);
+                    state.ring.push_back(Arc::new(event));
                     state.current += 1;
                     available -= 1;
+                    if let Some(receipt) = receipt {
+                        if receipt.epoch == fault && shared.fault() == fault {
+                            let _ = receipt.cursor.send(state.current);
+                        }
+                    }
                 }
                 drop(state);
                 shared.changed.send_replace(());
@@ -754,6 +816,27 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<EventTopic>(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn root_receipt_cannot_cross_a_publication_gap() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let bus = EventBus::open(&dir.path().join("host.sqlite3"), EventConfig::default()).unwrap();
+        let (cursor, epoch) = bus.sample().unwrap();
+        let mut watcher = bus.subscribe(Some(cursor), None).unwrap();
+        let (_undelivered, receipt) = oneshot::channel();
+        bus.mark_gap();
+        assert!(matches!(
+            bus.await_publication(epoch, receipt).await,
+            Err(Error::Io)
+        ));
+        assert!(matches!(
+            next(&mut watcher).await,
+            AuthorityMessage::Resync {
+                reason: ResyncReason::GapDetected,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

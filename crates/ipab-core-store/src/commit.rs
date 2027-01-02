@@ -109,6 +109,18 @@ impl ContentStore {
     }
 
     pub fn commit(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
+        self.commit_with_hook(req, |event| {
+            self.inner.config.event_hook.on_root_event(event)
+        })
+    }
+
+    /// Commit with a per-call replacement for the configured event hook.
+    /// The hook has the same ordering and nonblocking requirements as `RootEventHook`.
+    pub fn commit_with_hook(
+        &self,
+        req: CommitRequest<'_>,
+        hook: impl FnOnce(&RootEvent) -> EventToken,
+    ) -> Result<CommitOutcome, StoreError> {
         let mut state = self.inner.lock_for_edit()?;
         let root_id = req.root_id;
         let previous_head_cid = state.root(root_id)?.head_cid;
@@ -162,16 +174,11 @@ impl ContentStore {
             state.install_window(&previous_head_cid, &grace, &old);
             state.barrier(&old);
             state.release(&old);
-            Some(
-                self.inner
-                    .config
-                    .event_hook
-                    .on_root_event(&RootEvent::HeadChanged {
-                        root_id,
-                        previous_head_cid: previous_head_cid.clone(),
-                        new_head_cid: head_cid.clone(),
-                    }),
-            )
+            Some(hook(&RootEvent::HeadChanged {
+                root_id,
+                previous_head_cid: previous_head_cid.clone(),
+                new_head_cid: head_cid.clone(),
+            }))
         };
         state.mark_verified(&head_cid);
         Ok(CommitOutcome {

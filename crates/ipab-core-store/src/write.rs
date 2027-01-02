@@ -1,6 +1,7 @@
 use std::{
     collections::HashSet,
     io::{self, Read},
+    sync::Arc,
 };
 
 use ipab_core_types::Cid;
@@ -8,23 +9,24 @@ use ipab_core_types::Cid;
 use crate::{
     blockstore::{compute_cid, Block, CODEC_RAW, MAX_BLOCK_BYTES},
     car::{read_car_v1_header, read_car_v1_next_block},
-    db::{Deadline, StoreInner, Window},
+    db::{Deadline, State, StoreInner, Window},
     unixfs::{
+        dir::{encode_directory, DirEntryInput},
         file::{build_file_parent_node, read_exact_chunk, FileChildMeta},
         MAX_CHILDREN_PER_NODE,
     },
     CarImportReceipt, ContentStore, FileUploadReceipt, StoreError,
 };
 
-struct Operation<'a> {
-    store: &'a StoreInner,
+struct Operation {
+    store: Arc<StoreInner>,
     pinned: HashSet<Cid>,
 }
 
-impl<'a> Operation<'a> {
-    fn new(store: &'a StoreInner) -> Self {
+impl Operation {
+    fn new(store: &Arc<StoreInner>) -> Self {
         Self {
-            store,
+            store: store.clone(),
             pinned: HashSet::new(),
         }
     }
@@ -44,10 +46,29 @@ impl<'a> Operation<'a> {
 
     fn stage(&self, cid: &Cid, archive: Option<&HashSet<Cid>>) -> Result<(), StoreError> {
         let mut state = self.store.lock()?;
+        let closure = self.verify(&state, cid, archive)?;
+        self.stage_verified(&mut state, cid, &closure)
+    }
+
+    fn verify(
+        &self,
+        state: &State,
+        cid: &Cid,
+        archive: Option<&HashSet<Cid>>,
+    ) -> Result<HashSet<Cid>, StoreError> {
         let (closure, _) = state.verify(&self.store.blocks_dir, cid, archive)?;
         if archive.is_some_and(|set| set.len() != closure.len()) {
             return Err(StoreError::invalid_graph("CAR contains unreachable blocks"));
         }
+        Ok(closure)
+    }
+
+    fn stage_verified(
+        &self,
+        state: &mut State,
+        cid: &Cid,
+        closure: &HashSet<Cid>,
+    ) -> Result<(), StoreError> {
         let deadline = Deadline::new(&self.store.config, Window::Staging);
         let tx = state.conn.transaction()?;
         deadline.persist(&tx, cid)?;
@@ -55,8 +76,8 @@ impl<'a> Operation<'a> {
             state.failed = true;
             return Err(e.into());
         }
-        state.install_window(cid, &deadline, &closure);
-        state.barrier(&closure);
+        state.install_window(cid, &deadline, closure);
+        state.barrier(closure);
         state.mark_verified(cid);
         Ok(())
     }
@@ -66,15 +87,82 @@ impl<'a> Operation<'a> {
         self.insert(&cid, &bytes)?;
         Ok(meta)
     }
+
+    fn prepare<T>(
+        self,
+        cid: Cid,
+        archive: Option<&HashSet<Cid>>,
+        receipt: T,
+    ) -> Result<PreparedUpload<T>, StoreError> {
+        let closure = {
+            let state = self.store.lock()?;
+            self.verify(&state, &cid, archive)?
+        };
+        Ok(PreparedUpload {
+            operation: self,
+            cid,
+            closure,
+            receipt,
+        })
+    }
 }
 
-impl Drop for Operation<'_> {
+impl Drop for Operation {
     fn drop(&mut self) {
         self.store.unpin(&self.pinned);
     }
 }
 
+/// A verified upload protected only by live pins. Dropping it does not create
+/// or revoke a staging window; this is safe even when the CID is shared.
+pub struct PreparedUpload<T> {
+    operation: Operation,
+    cid: Cid,
+    closure: HashSet<Cid>,
+    receipt: T,
+}
+
+impl<T> PreparedUpload<T> {
+    pub fn stage(self) -> Result<T, StoreError> {
+        let mut state = self.operation.store.lock()?;
+        self.operation
+            .stage_verified(&mut state, &self.cid, &self.closure)?;
+        drop(state);
+        Ok(self.receipt)
+    }
+}
+
 impl ContentStore {
+    /// Stage a directory assembled from existing graphs without attaching it to a root.
+    /// The caller must protect children until this operation acquires its own pins.
+    pub fn stage_directory(&self, children: &[(String, Cid)]) -> Result<Cid, StoreError> {
+        let mut op = Operation::new(&self.inner);
+        let entries = {
+            let mut state = self.inner.lock()?;
+            let mut entries = Vec::with_capacity(children.len());
+            for (name, cid) in children {
+                let (closure, tsize) = state.verify(&self.inner.blocks_dir, cid, None)?;
+                let added = closure
+                    .into_iter()
+                    .filter(|c| op.pinned.insert(c.clone()))
+                    .collect();
+                state.retain(&added);
+                entries.push(DirEntryInput {
+                    name: name.clone(),
+                    cid: cid.clone(),
+                    tsize,
+                });
+            }
+            entries
+        };
+        let encoded = encode_directory(&entries)?;
+        for (cid, bytes) in &encoded.blocks {
+            op.insert(cid, bytes)?;
+        }
+        op.stage(&encoded.root_cid, None)?;
+        Ok(encoded.root_cid)
+    }
+
     pub fn put_raw_block(&self, bytes: &[u8]) -> Result<Cid, StoreError> {
         if bytes.len() > MAX_BLOCK_BYTES {
             return Err(StoreError::SizeLimitExceeded {
@@ -90,7 +178,14 @@ impl ContentStore {
         Ok(cid)
     }
 
-    pub fn upload_file<R: Read>(&self, mut reader: R) -> Result<FileUploadReceipt, StoreError> {
+    pub fn upload_file<R: Read>(&self, reader: R) -> Result<FileUploadReceipt, StoreError> {
+        self.prepare_file_upload(reader)?.stage()
+    }
+
+    pub fn prepare_file_upload<R: Read>(
+        &self,
+        mut reader: R,
+    ) -> Result<PreparedUpload<FileUploadReceipt>, StoreError> {
         let mut op = Operation::new(&self.inner);
         let mut levels: Vec<Vec<FileChildMeta>> = vec![Vec::new()];
         loop {
@@ -145,14 +240,21 @@ impl ContentStore {
                 }
             }
         };
-        op.stage(&root.cid, None)?;
-        Ok(FileUploadReceipt {
-            cid: root.cid,
+        let receipt = FileUploadReceipt {
+            cid: root.cid.clone(),
             size_bytes: root.logical_size,
-        })
+        };
+        op.prepare(root.cid, None, receipt)
     }
 
     pub fn import_car<R: Read>(&self, reader: R) -> Result<CarImportReceipt, StoreError> {
+        self.prepare_car_upload(reader)?.stage()
+    }
+
+    pub fn prepare_car_upload<R: Read>(
+        &self,
+        reader: R,
+    ) -> Result<PreparedUpload<CarImportReceipt>, StoreError> {
         let mut op = Operation::new(&self.inner);
         let mut reader = Counted {
             inner: reader,
@@ -164,12 +266,12 @@ impl ContentStore {
             op.insert(&cid, &data)?;
             received.insert(cid);
         }
-        op.stage(&root_cid, Some(&received))?;
-        Ok(CarImportReceipt {
-            root_cid,
+        let receipt = CarImportReceipt {
+            root_cid: root_cid.clone(),
             block_count: received.len() as u64,
             size_bytes: reader.bytes,
-        })
+        };
+        op.prepare(root_cid, Some(&received), receipt)
     }
 }
 

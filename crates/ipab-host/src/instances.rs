@@ -163,8 +163,21 @@ impl Host {
         limit: Option<usize>,
         page: Option<&str>,
     ) -> Result<crate::Snapshot<crate::Page<InstanceView>>> {
+        self.instance_list_with_budget(kind, app_id, limit, page, |_| {
+            Ok(crate::PageBudget::default())
+        })
+    }
+
+    pub fn instance_list_with_budget(
+        &self,
+        kind: Option<InstanceKind>,
+        app_id: Option<&str>,
+        limit: Option<usize>,
+        page: Option<&str>,
+        budget: impl FnOnce(u64) -> Result<crate::PageBudget>,
+    ) -> Result<crate::Snapshot<crate::Page<InstanceView>>> {
         use std::hash::{Hash, Hasher};
-        self.0.events.snapshot(|| {
+        self.0.events.snapshot_at(|cursor| {
             let gate = self.gate()?;
             self.ensure_open(&gate)?;
             let mut views: Vec<_> = gate
@@ -184,7 +197,7 @@ impl Host {
                 (view.instance_id, view.state as u8).hash(&mut version);
             }
             let key = format!("instances:{kind:?}:{app_id:?}:{}", version.finish());
-            crate::paginate(&key, limit, page, views)
+            crate::paginate(&key, limit, page, views, budget(cursor)?)
         })
     }
 

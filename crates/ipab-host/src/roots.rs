@@ -1,8 +1,8 @@
 use crate::{now_ms, utc, Connection, Error, Host, Result, Snapshot, MAX_INTEGER};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ipab_core_store::{
-    Captured, CommitOutcome, CommitRequest, ContentStore, DirListOptions, GcOptions, GcReport,
-    MissingTarget, StoreError,
+    Captured, CarImportReceipt, CommitOutcome, CommitRequest, ContentStore, DirListOptions,
+    FileUploadReceipt, GcOptions, GcReport, MissingTarget, PreparedUpload, StoreError,
 };
 use ipab_core_types::{
     Change, Cid, ContentPath, DirEntry, NodeInfo, NodeKind, RootId, Target, Time, WriteCondition,
@@ -270,6 +270,11 @@ pub struct Uploaded {
     pub staging_expires_at: Time,
 }
 
+pub enum PreparedTransfer {
+    File(PreparedUpload<FileUploadReceipt>),
+    Car(PreparedUpload<CarImportReceipt>),
+}
+
 #[derive(Clone, Debug)]
 pub struct DirectoryPage {
     pub origin_cid: Cid,
@@ -294,8 +299,20 @@ impl Host {
         page_size: Option<usize>,
         page_cursor: Option<&str>,
     ) -> Result<Snapshot<DirectoryPage>> {
+        self.list_directory_with_budget(target, page_size, page_cursor, |_, _| {
+            Ok(crate::PageBudget::default())
+        })
+    }
+
+    pub fn list_directory_with_budget(
+        &self,
+        target: &HostTarget,
+        page_size: Option<usize>,
+        page_cursor: Option<&str>,
+        budget: impl FnOnce(u64, &Cid) -> Result<crate::PageBudget>,
+    ) -> Result<Snapshot<DirectoryPage>> {
         let size = crate::page_size(page_size)?;
-        self.0.events.snapshot(|| {
+        self.0.events.snapshot_at(|cursor| {
             let captured = self.capture(target)?;
             let query = match target {
                 HostTarget::Root { root, path } => format!("root:{root:?}:{path}"),
@@ -308,35 +325,37 @@ impl Host {
                 offset,
                 limit: NonZeroUsize::new(size).ok_or(Error::Limit)?,
             })?;
-            let mut used = 0;
-            let mut entries = Vec::new();
-            let mut next = page.next_offset;
-            for entry in page.entries {
-                let kind = match entry.kind {
-                    NodeKind::Directory => "directory",
-                    NodeKind::Bundle => "bundle",
-                    NodeKind::File => "file",
-                };
-                let mut shape =
-                    serde_json::json!({"name":entry.name,"cid":entry.cid.as_str(),"kind":kind});
-                if let Some(bytes) = entry.size_bytes {
-                    shape["sizeBytes"] = bytes.into();
-                }
-                let bytes = crate::encoded_size(&shape)? + 1;
-                if used + bytes > crate::PAGE_BYTES {
-                    if entries.is_empty() {
-                        return Err(Error::Limit);
-                    }
-                    next = Some(offset.checked_add(entries.len()).ok_or(Error::Limit)?);
-                    break;
-                }
-                used += bytes;
-                entries.push(entry);
+            if page_cursor.is_some() && page.entries.is_empty() {
+                return Err(Error::InvalidPageCursor);
             }
+            let total = offset
+                .checked_add(page.entries.len())
+                .and_then(|n| n.checked_add(usize::from(page.next_offset.is_some())))
+                .ok_or(Error::Limit)?;
+            let page = crate::page_prefix(
+                &key,
+                offset,
+                total,
+                page.entries,
+                budget(cursor, origin)?,
+                |entry| {
+                    let kind = match entry.kind {
+                        NodeKind::Directory => "directory",
+                        NodeKind::Bundle => "bundle",
+                        NodeKind::File => "file",
+                    };
+                    let mut shape =
+                        serde_json::json!({"name":entry.name,"cid":entry.cid.as_str(),"kind":kind});
+                    if let Some(bytes) = entry.size_bytes {
+                        shape["sizeBytes"] = bytes.into();
+                    }
+                    crate::encoded_size(&shape)
+                },
+            )?;
             Ok(DirectoryPage {
                 origin_cid: origin.clone(),
-                entries,
-                next_page_cursor: next.map(|n| page_token(&key, n)),
+                entries: page.entries,
+                next_page_cursor: page.next_page_cursor,
             })
         })
     }
@@ -350,9 +369,43 @@ impl Host {
     ) -> Result<CommitOutcome> {
         let host = self.clone();
         crate::blocking(move || {
-            host.write_sync(connection, root.into(), expected.as_ref(), &changes)
+            host.write_sync(connection, root.into(), expected.as_ref(), &changes, None)
         })
         .await
+    }
+
+    /// Wait for the changed Root's exact published event outside the commit gates.
+    pub async fn write_with_cursor(
+        &self,
+        connection: Connection,
+        root: WritableRoot,
+        expected: Option<Cid>,
+        changes: Vec<Change>,
+    ) -> Result<Snapshot<CommitOutcome>> {
+        let (_, epoch) = self.0.events.sample()?;
+        let (cursor, receipt) = tokio::sync::oneshot::channel();
+        let host = self.clone();
+        let value = crate::blocking(move || {
+            host.write_sync(
+                connection,
+                root.into(),
+                expected.as_ref(),
+                &changes,
+                Some(crate::events::PublicationReceipt { epoch, cursor }),
+            )
+        })
+        .await?;
+        let cursor = match value.event_token() {
+            Some(_) => self.0.events.await_publication(epoch, receipt).await?,
+            None => {
+                let (cursor, current_epoch) = self.0.events.sample()?;
+                if epoch != current_epoch {
+                    return Err(Error::Io);
+                }
+                cursor
+            }
+        };
+        Ok(Snapshot { cursor, value })
     }
 
     fn write_sync(
@@ -361,6 +414,7 @@ impl Host {
         root: RootName,
         expected: Option<&Cid>,
         changes: &[Change],
+        receipt: Option<crate::events::PublicationReceipt>,
     ) -> Result<CommitOutcome> {
         if root == RootName::Applications {
             return Err(Error::Forbidden);
@@ -380,12 +434,12 @@ impl Host {
                 }
                 #[cfg(test)]
                 self.0.roots.write_test.with_both_gates.reach();
-                self.commit_root(root, expected, changes)
+                self.commit_root(root, expected, changes, receipt)
             }
             None => {
                 drop(gate);
                 let _root = self.0.roots.lock(root)?;
-                self.commit_root(root, expected, changes)
+                self.commit_root(root, expected, changes, receipt)
             }
         }
     }
@@ -395,12 +449,19 @@ impl Host {
         root: RootName,
         expected: Option<&Cid>,
         changes: &[Change],
+        receipt: Option<crate::events::PublicationReceipt>,
     ) -> Result<CommitOutcome> {
-        Ok(self.0.store.commit(CommitRequest {
+        let request = CommitRequest {
             root_id: self.0.roots.id(root),
             expected_head_cid: expected,
             changes,
-        })?)
+        };
+        Ok(match receipt {
+            Some(receipt) => self.0.store.commit_with_hook(request, |event| {
+                self.0.events.enqueue_root(event, Some(receipt))
+            })?,
+            None => self.0.store.commit(request)?,
+        })
     }
 
     pub async fn copy_from(
@@ -424,6 +485,7 @@ impl Host {
                     cid: captured.cid().clone(),
                     condition,
                 }],
+                None,
             )
         })
         .await
@@ -446,6 +508,47 @@ impl Host {
             cid: receipt.root_cid,
             size_bytes: receipt.size_bytes,
             staging_expires_at: expires_at,
+        })
+    }
+
+    pub fn prepare_transfer(
+        &self,
+        reader: impl std::io::Read,
+        car: bool,
+    ) -> Result<PreparedTransfer> {
+        Ok(if car {
+            PreparedTransfer::Car(self.0.store.prepare_car_upload(reader)?)
+        } else {
+            PreparedTransfer::File(self.0.store.prepare_file_upload(reader)?)
+        })
+    }
+
+    pub fn stage_transfer(&self, prepared: PreparedTransfer) -> Result<Uploaded> {
+        let staging_expires_at = utc(deadline(self.0.staging_ttl)?)?;
+        let (cid, size_bytes) = match prepared {
+            PreparedTransfer::File(file) => {
+                let receipt = file.stage()?;
+                (receipt.cid, receipt.size_bytes)
+            }
+            PreparedTransfer::Car(car) => {
+                let receipt = car.stage()?;
+                (receipt.root_cid, receipt.size_bytes)
+            }
+        };
+        Ok(Uploaded {
+            cid,
+            size_bytes,
+            staging_expires_at,
+        })
+    }
+
+    pub fn stage_directory(&self, children: &[(String, Cid)], size_bytes: u64) -> Result<Uploaded> {
+        let staging_expires_at = utc(deadline(self.0.staging_ttl)?)?;
+        let cid = self.0.store.stage_directory(children)?;
+        Ok(Uploaded {
+            cid,
+            size_bytes,
+            staging_expires_at,
         })
     }
 
@@ -608,6 +711,60 @@ pub(crate) fn page_offset(query: &str, token: Option<&str>) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::instances::tests::{bounded, fixture_host, start_fixture};
+
+    #[tokio::test]
+    async fn root_write_receipts_survive_replay_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::HostConfig::new(dir.path().to_owned());
+        config.events.ring_capacity = 1;
+        let host = Host::recover(config, crate::ProcessRecovery::ConfirmedConverged)
+            .unwrap()
+            .activate("test".into(), Arc::new(|_| unreachable!()))
+            .unwrap();
+        let (start, epoch) = host.0.events.sample().unwrap();
+        let connection = host.open_connection().unwrap();
+        let mut receipts = Vec::new();
+        for path in ["/first", "/second"] {
+            let (cursor, receipt) = tokio::sync::oneshot::channel();
+            let outcome = host
+                .write_sync(
+                    connection,
+                    RootName::Local,
+                    None,
+                    &[Change::Mkdir {
+                        path: ContentPath::parse(path).unwrap(),
+                    }],
+                    Some(crate::events::PublicationReceipt { cursor, epoch }),
+                )
+                .unwrap();
+            assert!(outcome.changed());
+            receipts.push(receipt);
+        }
+        let second = bounded(
+            host.0
+                .events
+                .await_publication(epoch, receipts.pop().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, start + 2);
+        assert!(matches!(
+            host.0.events.subscribe(Some(start), None),
+            Err(Error::Resync)
+        ));
+        let first = bounded(
+            host.0
+                .events
+                .await_publication(epoch, receipts.pop().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, start + 1);
+        assert_eq!(host.cursor().unwrap(), second);
+        assert_eq!(host.0.events.sample().unwrap().1, epoch);
+        host.close_connection(connection);
+        host.shutdown().await.unwrap();
+    }
 
     fn queued_write(
         host: &Host,

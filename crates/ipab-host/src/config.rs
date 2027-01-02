@@ -148,7 +148,16 @@ impl Host {
         limit: Option<usize>,
         cursor: Option<&str>,
     ) -> Result<Snapshot<Page<RegistryBinding>>> {
-        self.0.events.snapshot(|| {
+        self.registry_list_with_budget(limit, cursor, |_| Ok(crate::PageBudget::default()))
+    }
+
+    pub fn registry_list_with_budget(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        budget: impl FnOnce(u64) -> Result<crate::PageBudget>,
+    ) -> Result<Snapshot<Page<RegistryBinding>>> {
+        self.0.events.snapshot_at(|sample| {
             let gate = self.gate()?;
             self.ensure_open(&gate)?;
             let db = self.db()?;
@@ -162,7 +171,7 @@ impl Host {
                     list.push(binding_view(&id, &binding));
                 }
             }
-            crate::paginate(&key, limit, cursor, list)
+            crate::paginate(&key, limit, cursor, list, budget(sample)?)
         })
     }
 
@@ -506,7 +515,16 @@ impl Host {
         limit: Option<usize>,
         cursor: Option<&str>,
     ) -> Result<Snapshot<Page<ServiceInfo>>> {
-        self.0.events.snapshot(|| {
+        self.service_list_with_budget(limit, cursor, |_| Ok(crate::PageBudget::default()))
+    }
+
+    pub fn service_list_with_budget(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        budget: impl FnOnce(u64) -> Result<crate::PageBudget>,
+    ) -> Result<Snapshot<Page<ServiceInfo>>> {
+        self.0.events.snapshot_at(|sample| {
             let gate = self.gate()?;
             self.ensure_open(&gate)?;
             let db = self.db()?;
@@ -518,7 +536,7 @@ impl Host {
             // may change without a durable update or a new configuration CAS rev.
             let version = gate.services.list_hasher.hash_one(&list);
             let key = format!("services:{version}");
-            crate::paginate(&key, limit, cursor, list)
+            crate::paginate(&key, limit, cursor, list, budget(sample)?)
         })
     }
 
