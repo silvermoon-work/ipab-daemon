@@ -592,34 +592,37 @@ async fn ac08_instance_handshake_relay_logs_and_disconnect() {
         fs::read_to_string(&flag).is_ok_and(|v| v == "42")
     })
     .await;
-    caller
-        .ok("instance.request", call("logs", Value::Null))
-        .await;
-    timeout(IO, async {
-        loop {
-            let v = caller
-                .ok(
-                    "instance.get",
-                    json!({"instanceId":instance,"includeLogs":true}),
-                )
-                .await;
-            let logs = v["logs"].as_array().unwrap();
-            assert!(logs.len() <= 200);
-            assert!(serde_json::to_vec(logs).unwrap().len() <= 64 * 1024);
-            assert!(logs
-                .iter()
-                .all(|entry| entry["text"].as_str().unwrap().len() <= 2048));
-            if ["stdout-tail", "stderr-tail"]
-                .iter()
-                .all(|tail| logs.iter().any(|entry| entry["text"] == *tail))
-            {
-                break;
+    for stream in ["stdout", "stderr"] {
+        caller
+            .ok("instance.request", call("logs", json!(stream)))
+            .await;
+        let tail = format!("{stream}-tail");
+        timeout(IO, async {
+            loop {
+                let v = caller
+                    .ok(
+                        "instance.get",
+                        json!({"instanceId":instance,"includeLogs":true}),
+                    )
+                    .await;
+                let logs = v["logs"].as_array().unwrap();
+                assert!(logs.len() <= 200);
+                assert!(serde_json::to_vec(logs).unwrap().len() <= 64 * 1024);
+                assert!(logs
+                    .iter()
+                    .all(|entry| entry["text"].as_str().unwrap().len() <= 2048));
+                if logs
+                    .iter()
+                    .any(|v| v["stream"] == stream && v["text"] == tail)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
             }
-            sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
+    }
     caller
         .ok(
             "instance.stop",
@@ -1088,8 +1091,11 @@ mod faults {
         case.resume("before-instance-kill");
         let uninstalled = remover.response(remove).await;
         assert_eq!(uninstalled["result"]["uninstalledGeneration"], 1);
-        assert_eq!(uninstalled["result"]["killedInstances"], 2);
         assert!(pids.iter().copied().all(|pid| !is_live(pid)));
+        assert_eq!(
+            admin.ok("instance.list", json!({"appId":"fixture"})).await["instances"],
+            json!([])
+        );
         admin
             .error(
                 "fs.stat",

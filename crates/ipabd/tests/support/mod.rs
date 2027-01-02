@@ -140,8 +140,9 @@ impl Peer {
         let frame = self.response(id).await;
         assert!(
             frame.get("result").is_some(),
-            "{method}: RPC error code {}",
-            frame["error"]["code"]
+            "{method}: RPC error code {}, startup kind {}",
+            frame["error"]["code"],
+            frame["error"]["data"]["details"]["kind"]
         );
         frame["result"].clone()
     }

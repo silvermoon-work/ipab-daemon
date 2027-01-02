@@ -60,5 +60,14 @@ jobs:
             if (!($results -match "^test $test \.\.\. ok$")) { throw "E2E scenario did not execute: $test" }
           }
           if (!($results -match '0 failed; 0 ignored;')) { throw 'Unexpected E2E result counts' }
-      - run: cargo test --workspace
+      - name: Run workspace regressions
+        shell: pwsh
+        run: |
+          if ($IsMacOS) {
+            # RPC path fixtures must not traverse /var, which is a symlink on macOS.
+            $env:TMPDIR = & bash -c 'cd "$TMPDIR" && pwd -P'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo test --workspace
+          exit $LASTEXITCODE
       - run: cargo build --release --bin ipabd

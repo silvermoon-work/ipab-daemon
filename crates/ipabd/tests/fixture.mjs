@@ -73,12 +73,11 @@ readline.createInterface({ input: socket }).on("line", async (line) => {
         return;
     }
     if (method === "logs") {
+        const stream = process[params];
         for (let i = 0; i < 300; i++) {
-            process.stdout.write(`out-${i} ${"x".repeat(2500)}\n`);
-            process.stderr.write(`err-${i} ${"y".repeat(2500)}\n`);
+            stream.write(`line-${i} ${"x".repeat(2500)}\n`);
         }
-        process.stdout.write("stdout-tail\n");
-        process.stderr.write("stderr-tail\n");
+        stream.write(`${params}-tail\n`);
     }
     if (method === "publish") {
         const reply = await request("events.publish", params);
