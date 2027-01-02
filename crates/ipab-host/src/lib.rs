@@ -27,7 +27,8 @@ pub use instances::{
 };
 pub use relay::{ApplicationError, ApplicationEvent, ApplicationReply, Outbound};
 pub use roots::{
-    DirectoryPage, HostTarget, LeaseBorrow, LeaseId, LeaseReceipt, RootName, Uploaded, WritableRoot,
+    DirectoryPage, HostTarget, LeaseBorrow, LeaseId, LeaseReceipt, PreparedTransfer, RootName,
+    Uploaded, WritableRoot,
 };
 
 use ipab_core_instance::{InstanceConfig, InstanceManager, MaterializationLimits};
@@ -59,6 +60,45 @@ pub struct Snapshot<T> {
 pub struct Page<T> {
     pub entries: Vec<T>,
     pub next_page_cursor: Option<String>,
+}
+
+/// Wire space available after encoding the response with an empty list and no
+/// continuation token. The transport computes this from the sampled cursor.
+#[derive(Clone, Copy)]
+pub struct PageBudget {
+    remaining: usize,
+    include_token: bool,
+}
+
+impl PageBudget {
+    pub fn framed(max_frame_bytes: usize, empty_frame_bytes: usize) -> Result<Self> {
+        Ok(Self {
+            remaining: max_frame_bytes
+                .checked_sub(empty_frame_bytes)
+                .ok_or(Error::Limit)?,
+            include_token: true,
+        })
+    }
+
+    fn fits(self, bytes: usize, token: Option<&str>) -> bool {
+        let token_overhead = if self.include_token {
+            token.map_or(0, |token| b",\"nextPageCursor\":\"\"".len() + token.len())
+        } else {
+            0
+        };
+        bytes
+            .checked_add(token_overhead)
+            .is_some_and(|used| used <= self.remaining)
+    }
+}
+
+impl Default for PageBudget {
+    fn default() -> Self {
+        Self {
+            remaining: PAGE_BYTES,
+            include_token: false,
+        }
+    }
 }
 
 /// Opaque identity assigned by the host to one physical control connection.
@@ -416,6 +456,7 @@ pub(crate) fn paginate<T: Serialize>(
     limit: Option<usize>,
     cursor: Option<&str>,
     values: Vec<T>,
+    budget: PageBudget,
 ) -> Result<Page<T>> {
     let limit = page_size(limit)?;
     let offset = roots::page_offset(key, cursor)?;
@@ -423,22 +464,50 @@ pub(crate) fn paginate<T: Serialize>(
         return Err(Error::InvalidPageCursor);
     }
     let total = values.len();
+    page_prefix(
+        key,
+        offset,
+        total,
+        values.into_iter().skip(offset).take(limit),
+        budget,
+        encoded_size,
+    )
+}
+
+pub(crate) fn page_prefix<T>(
+    key: &str,
+    offset: usize,
+    total: usize,
+    values: impl IntoIterator<Item = T>,
+    budget: PageBudget,
+    mut size: impl FnMut(&T) -> Result<usize>,
+) -> Result<Page<T>> {
     let mut used = 0;
     let mut entries = Vec::new();
-    for value in values.into_iter().skip(offset).take(limit) {
-        let size = encoded_size(&value)? + 1;
-        if used + size > PAGE_BYTES {
-            if entries.is_empty() {
+    let mut selected = 0;
+    let mut next_page_cursor = None;
+    for value in values {
+        used += size(&value)? + usize::from(!entries.is_empty());
+        if !budget.fits(used, None) {
+            if selected == 0 {
                 return Err(Error::Limit);
             }
             break;
         }
         entries.push(value);
-        used += size;
+        let next = offset.checked_add(entries.len()).ok_or(Error::Limit)?;
+        let token = (next < total).then(|| roots::page_token(key, next));
+        if budget.fits(used, token.as_deref()) {
+            selected = entries.len();
+            next_page_cursor = token;
+        }
     }
-    let next = offset + entries.len();
+    if selected == 0 && !entries.is_empty() {
+        return Err(Error::Limit);
+    }
+    entries.truncate(selected);
     Ok(Page {
         entries,
-        next_page_cursor: (next < total).then(|| roots::page_token(key, next)),
+        next_page_cursor,
     })
 }

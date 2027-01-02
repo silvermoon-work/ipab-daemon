@@ -1,8 +1,8 @@
 use crate::{now_ms, utc, Connection, Error, Host, Result, Snapshot, MAX_INTEGER};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ipab_core_store::{
-    Captured, CommitOutcome, CommitRequest, ContentStore, DirListOptions, GcOptions, GcReport,
-    MissingTarget, StoreError,
+    Captured, CarImportReceipt, CommitOutcome, CommitRequest, ContentStore, DirListOptions,
+    FileUploadReceipt, GcOptions, GcReport, MissingTarget, PreparedUpload, StoreError,
 };
 use ipab_core_types::{
     Change, Cid, ContentPath, DirEntry, NodeInfo, NodeKind, RootId, Target, Time, WriteCondition,
@@ -270,6 +270,11 @@ pub struct Uploaded {
     pub staging_expires_at: Time,
 }
 
+pub enum PreparedTransfer {
+    File(PreparedUpload<FileUploadReceipt>),
+    Car(PreparedUpload<CarImportReceipt>),
+}
+
 #[derive(Clone, Debug)]
 pub struct DirectoryPage {
     pub origin_cid: Cid,
@@ -294,8 +299,20 @@ impl Host {
         page_size: Option<usize>,
         page_cursor: Option<&str>,
     ) -> Result<Snapshot<DirectoryPage>> {
+        self.list_directory_with_budget(target, page_size, page_cursor, |_, _| {
+            Ok(crate::PageBudget::default())
+        })
+    }
+
+    pub fn list_directory_with_budget(
+        &self,
+        target: &HostTarget,
+        page_size: Option<usize>,
+        page_cursor: Option<&str>,
+        budget: impl FnOnce(u64, &Cid) -> Result<crate::PageBudget>,
+    ) -> Result<Snapshot<DirectoryPage>> {
         let size = crate::page_size(page_size)?;
-        self.0.events.snapshot(|| {
+        self.0.events.snapshot_at(|cursor| {
             let captured = self.capture(target)?;
             let query = match target {
                 HostTarget::Root { root, path } => format!("root:{root:?}:{path}"),
@@ -308,35 +325,37 @@ impl Host {
                 offset,
                 limit: NonZeroUsize::new(size).ok_or(Error::Limit)?,
             })?;
-            let mut used = 0;
-            let mut entries = Vec::new();
-            let mut next = page.next_offset;
-            for entry in page.entries {
-                let kind = match entry.kind {
-                    NodeKind::Directory => "directory",
-                    NodeKind::Bundle => "bundle",
-                    NodeKind::File => "file",
-                };
-                let mut shape =
-                    serde_json::json!({"name":entry.name,"cid":entry.cid.as_str(),"kind":kind});
-                if let Some(bytes) = entry.size_bytes {
-                    shape["sizeBytes"] = bytes.into();
-                }
-                let bytes = crate::encoded_size(&shape)? + 1;
-                if used + bytes > crate::PAGE_BYTES {
-                    if entries.is_empty() {
-                        return Err(Error::Limit);
-                    }
-                    next = Some(offset.checked_add(entries.len()).ok_or(Error::Limit)?);
-                    break;
-                }
-                used += bytes;
-                entries.push(entry);
+            if page_cursor.is_some() && page.entries.is_empty() {
+                return Err(Error::InvalidPageCursor);
             }
+            let total = offset
+                .checked_add(page.entries.len())
+                .and_then(|n| n.checked_add(usize::from(page.next_offset.is_some())))
+                .ok_or(Error::Limit)?;
+            let page = crate::page_prefix(
+                &key,
+                offset,
+                total,
+                page.entries,
+                budget(cursor, origin)?,
+                |entry| {
+                    let kind = match entry.kind {
+                        NodeKind::Directory => "directory",
+                        NodeKind::Bundle => "bundle",
+                        NodeKind::File => "file",
+                    };
+                    let mut shape =
+                        serde_json::json!({"name":entry.name,"cid":entry.cid.as_str(),"kind":kind});
+                    if let Some(bytes) = entry.size_bytes {
+                        shape["sizeBytes"] = bytes.into();
+                    }
+                    crate::encoded_size(&shape)
+                },
+            )?;
             Ok(DirectoryPage {
                 origin_cid: origin.clone(),
-                entries,
-                next_page_cursor: next.map(|n| page_token(&key, n)),
+                entries: page.entries,
+                next_page_cursor: page.next_page_cursor,
             })
         })
     }
@@ -446,6 +465,47 @@ impl Host {
             cid: receipt.root_cid,
             size_bytes: receipt.size_bytes,
             staging_expires_at: expires_at,
+        })
+    }
+
+    pub fn prepare_transfer(
+        &self,
+        reader: impl std::io::Read,
+        car: bool,
+    ) -> Result<PreparedTransfer> {
+        Ok(if car {
+            PreparedTransfer::Car(self.0.store.prepare_car_upload(reader)?)
+        } else {
+            PreparedTransfer::File(self.0.store.prepare_file_upload(reader)?)
+        })
+    }
+
+    pub fn stage_transfer(&self, prepared: PreparedTransfer) -> Result<Uploaded> {
+        let staging_expires_at = utc(deadline(self.0.staging_ttl)?)?;
+        let (cid, size_bytes) = match prepared {
+            PreparedTransfer::File(file) => {
+                let receipt = file.stage()?;
+                (receipt.cid, receipt.size_bytes)
+            }
+            PreparedTransfer::Car(car) => {
+                let receipt = car.stage()?;
+                (receipt.root_cid, receipt.size_bytes)
+            }
+        };
+        Ok(Uploaded {
+            cid,
+            size_bytes,
+            staging_expires_at,
+        })
+    }
+
+    pub fn stage_directory(&self, children: &[(String, Cid)], size_bytes: u64) -> Result<Uploaded> {
+        let staging_expires_at = utc(deadline(self.0.staging_ttl)?)?;
+        let cid = self.0.store.stage_directory(children)?;
+        Ok(Uploaded {
+            cid,
+            size_bytes,
+            staging_expires_at,
         })
     }
 

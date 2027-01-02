@@ -339,7 +339,16 @@ impl Host {
         limit: Option<usize>,
         page_cursor: Option<&str>,
     ) -> Result<Snapshot<Page<InstalledApp>>> {
-        self.0.events.snapshot(|| {
+        self.app_list_with_budget(limit, page_cursor, |_| Ok(crate::PageBudget::default()))
+    }
+
+    pub fn app_list_with_budget(
+        &self,
+        limit: Option<usize>,
+        page_cursor: Option<&str>,
+        budget: impl FnOnce(u64) -> Result<crate::PageBudget>,
+    ) -> Result<Snapshot<Page<InstalledApp>>> {
+        self.0.events.snapshot_at(|cursor| {
             let gate = self.gate()?;
             self.ensure_open(&gate)?;
             let key = format!("apps:{}", gate.apps.head);
@@ -348,6 +357,7 @@ impl Host {
                 limit,
                 page_cursor,
                 gate.apps.installed.values().cloned().collect(),
+                budget(cursor)?,
             )
         })
     }

@@ -22,6 +22,7 @@ use ipab_core_types::{Change, Cid, DirEntry, RootId};
 
 pub use error::{MissingTarget, StoreError};
 pub use view::{Captured, CapturedReader};
+pub use write::PreparedUpload;
 
 pub const HARD_MAX_ROOTS: usize = 4096;
 

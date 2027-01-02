@@ -388,8 +388,15 @@ impl EventBus {
     }
 
     pub fn snapshot<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<Snapshot<T>> {
+        self.snapshot_at(|_| read())
+    }
+
+    pub(crate) fn snapshot_at<T>(
+        &self,
+        read: impl FnOnce(u64) -> Result<T>,
+    ) -> Result<Snapshot<T>> {
         let (cursor, epoch) = self.sample()?;
-        let value = read()?;
+        let value = read(cursor)?;
         if self.shared.fault() != epoch {
             return Err(Error::Io);
         }
