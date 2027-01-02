@@ -1,0 +1,30 @@
+[package]
+name = "ipab-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+cid.workspace = true
+crossbeam-queue = "0.3"
+getrandom = "0.4"
+ipab-core-instance = { path = "../ipab-core-instance" }
+ipab-core-store = { path = "../ipab-core-store" }
+ipab-core-types = { path = "../ipab-core-types" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
