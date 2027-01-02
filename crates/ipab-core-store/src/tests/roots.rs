@@ -605,6 +605,7 @@ enum Observation {
     Collected(GcReport),
     MissingRoot,
     MissingBlock(Cid),
+    IncompleteGraph(Vec<Cid>),
     CasConflict(Cid, Cid),
 }
 
@@ -670,6 +671,9 @@ fn observe(result: Result<Observation, StoreError>) -> Observation {
         Ok(observation) => observation,
         Err(StoreError::NotFound(MissingTarget::Root(_))) => Observation::MissingRoot,
         Err(StoreError::NotFound(MissingTarget::Block(cid))) => Observation::MissingBlock(cid),
+        Err(StoreError::IncompleteGraph { missing_cids }) => {
+            Observation::IncompleteGraph(missing_cids)
+        }
         Err(StoreError::CasConflict {
             expected_head_cid,
             actual_head_cid,
@@ -677,6 +681,59 @@ fn observe(result: Result<Observation, StoreError>) -> Observation {
         }) => Observation::CasConflict(expected_head_cid, actual_head_cid),
         Err(error) => panic!("unexpected property failure: {error}"),
     }
+}
+
+#[test]
+fn mr14_commit_observes_missing_child_between_gc_batches() {
+    use crate::unixfs::file::{build_file_parent_node, FileChildMeta};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::default());
+    let store = ContentStore::open(config(dir.path(), &clock, 4, 2)).unwrap();
+    let root = store.create_root(None).unwrap().0;
+    let data = [7];
+    let child = crate::blockstore::compute_cid(crate::blockstore::CODEC_RAW, &data);
+    let (parent, bytes, _) = build_file_parent_node(&[FileChildMeta {
+        cid: child.clone(),
+        logical_size: 1,
+        tsize: 1,
+    }])
+    .unwrap();
+    // GC visits blocks in insertion order, so import the child first.
+    let archive = super::codecs::archive(
+        &parent,
+        &[(child.clone(), data.to_vec()), (parent.clone(), bytes)],
+    );
+    store.import_car(archive.as_slice()).unwrap();
+    let opts = GcOptions {
+        max_deletions: NonZeroUsize::MIN,
+        ..GcOptions::default()
+    };
+
+    assert_eq!(store.run_gc(opts).unwrap().deleted, 0);
+    assert!(present(&store, &child));
+    assert!(present(&store, &parent));
+
+    clock.at(5, 5);
+    assert_eq!(store.run_gc(opts).unwrap().deleted, 1);
+    assert!(!present(&store, &child));
+    assert!(present(&store, &parent));
+
+    let result = store
+        .commit(CommitRequest {
+            root_id: root.root_id,
+            expected_head_cid: Some(&root.head_cid),
+            changes: &[set("/nested/file", &parent)],
+        })
+        .map(|outcome| Observation::Head(outcome.head_cid().clone(), outcome.changed()));
+    assert_eq!(observe(result), Observation::IncompleteGraph(vec![child]));
+    assert_eq!(
+        store.get_root(root.root_id).unwrap().head_cid,
+        root.head_cid
+    );
+
+    assert_eq!(store.run_gc(opts).unwrap().deleted, 1);
+    assert!(!present(&store, &parent));
 }
 
 fn permutation_trace(order: &[usize], labels: &[usize], actions: &[(usize, u8)]) -> Equivalence {
