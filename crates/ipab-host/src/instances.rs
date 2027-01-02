@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ipab_core_instance::{
     BoxFuture, BundleEntry, BundleEntryKind, BundleSource, CancellationToken, CommandSpec,
     InstanceError, InstanceEventSink, InstanceInfo, LaunchContext, PreparedBundle, ProcessSpawner,
-    RuntimeAdapter, SpawnReceipt, StartSpec, StdioConfig, StreamMode,
+    RuntimeAdapter, SpawnReceipt, StartSpec, StartedInstance, StdioConfig, StreamMode,
 };
 use ipab_core_store::{Captured, ContentStore, RawLink, StoreError};
 use ipab_core_types::{
@@ -75,6 +75,7 @@ impl Host {
                 gate.relay.close_instance(id);
                 gate.broadcast.close_instance(id);
                 self.0.events.emit(Event::Instance { instance_id: id });
+                let _ = self.invalidate_instance_service(&record);
             }
         }
         self.0.outbound.send_replace(());
@@ -133,12 +134,7 @@ impl Host {
         });
         record.readiness.send_replace(Some(Ok(view.clone())));
         record.changed.notify_one();
-        drop(gate);
-        if let Some(id) = record.service_id() {
-            if self.service_changed(id).is_err() {
-                eprintln!("ipab-host: service readiness projection failed");
-            }
-        }
+        let _ = self.invalidate_instance_service(&record);
         Ok(InstanceHello {
             instance: view,
             cursor,
@@ -200,7 +196,7 @@ impl Host {
         mode.validate()?;
         let cursor = self.0.events.cursor()?;
         let stop = mode.request();
-        let record = {
+        let (record, projection) = {
             let mut gate = self.0.gate.lock().unwrap();
             let record = gate.instances.get(id).ok_or_else(|| {
                 if gate.instances.stopped.contains(&id) {
@@ -215,13 +211,21 @@ impl Host {
             gate.relay.close_instance(id);
             gate.broadcast.close_instance(id);
             self.0.events.emit(Event::Instance { instance_id: id });
-            record
+            let projection = self.invalidate_instance_service(&record);
+            (record, projection)
         };
         self.apply_stop(&record, stop).await;
-        if let Some(id) = record.service_id() {
-            self.service_changed(id)?;
-        }
+        projection?;
         Ok(crate::Snapshot { cursor, value: id })
+    }
+
+    // Call under AppGate so the invalidation and its visible state cannot be reordered.
+    fn invalidate_instance_service(&self, record: &Record) -> Result<()> {
+        if let Some(id) = record.service_id() {
+            self.service_changed(id)
+                .inspect_err(|_| self.0.events.mark_gap())?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn converge_instances(&self, records: Vec<Arc<Record>>) -> Result<usize> {
@@ -239,7 +243,11 @@ impl Host {
     async fn apply_stop(&self, record: &Record, stop: StopRequest) {
         match stop {
             StopRequest::Kill => {
-                if record.l0_exit.get().is_none() && self.0.manager.kill(record.id).await.is_ok() {
+                let _kill = record.kill.lock().await;
+                if !record.kill_accepted.load(Ordering::Acquire)
+                    && record.l0_exit.get().is_none()
+                    && self.0.manager.kill(record.id).await.is_ok()
+                {
                     record.kill_accepted.store(true, Ordering::Release);
                 }
             }
@@ -352,6 +360,8 @@ impl Host {
     }
 
     async fn run_instance(&self, record: Arc<Record>) {
+        #[cfg(test)]
+        record.test.before_claim.reach();
         let can_start = {
             let gate = self.0.gate.lock().unwrap();
             let mut control = record.control.lock().unwrap();
@@ -374,18 +384,7 @@ impl Host {
             return;
         }
 
-        let run = self.0.manager.start(
-            record.id,
-            StartSpec {
-                app_cid: record.app.app_cid.clone(),
-                app_args: record.args.clone(),
-                stdio: StdioConfig {
-                    stdin: StreamMode::Piped,
-                    stdout: StreamMode::Piped,
-                    stderr: StreamMode::Piped,
-                },
-            },
-        );
+        let run = self.start_l0(&record);
         let mut io = match run {
             Ok(started) => {
                 record.control.lock().unwrap().accepted = true;
@@ -508,7 +507,29 @@ impl Host {
             finish_reader(&mut out, deadline),
             finish_reader(&mut err, deadline)
         );
+        // L0 delivers on_exit just before releasing its admission slot.
+        while self.0.manager.inspect(record.id).is_ok() {
+            tokio::task::yield_now().await;
+        }
         self.finish_instance(&record, exit, None).await;
+    }
+
+    fn start_l0(&self, record: &Record) -> std::result::Result<StartedInstance, InstanceError> {
+        let started = self.0.manager.start(
+            record.id,
+            StartSpec {
+                app_cid: record.app.app_cid.clone(),
+                app_args: record.args.clone(),
+                stdio: StdioConfig {
+                    stdin: StreamMode::Piped,
+                    stdout: StreamMode::Piped,
+                    stderr: StreamMode::Piped,
+                },
+            },
+        );
+        #[cfg(test)]
+        record.test.start_return.reach();
+        started
     }
 
     fn issue_bootstrap(&self, record: &Arc<Record>, deadline: Instant) -> Result<Option<Vec<u8>>> {
@@ -556,6 +577,7 @@ impl Host {
         self.0.events.emit(Event::Instance {
             instance_id: record.id,
         });
+        let _ = self.invalidate_instance_service(record);
     }
 
     fn idle_deadline(&self, record: &Record) -> Option<Instant> {
@@ -598,6 +620,8 @@ impl Host {
         reason: ExitReason,
         early_error: Option<Error>,
     ) {
+        #[cfg(test)]
+        record.test.before_terminal.reach();
         let (terminal, startup_error) = {
             let mut gate = self.0.gate.lock().unwrap();
             if gate.instances.get(record.id).is_none() {
@@ -649,9 +673,11 @@ impl Host {
                 .await
                 .is_err()
             {
-                eprintln!("ipab-host: service terminal projection failed");
+                self.0.events.mark_gap();
             }
         }
+        // Publish only after any in-flight kill has recorded its L0 acceptance.
+        let _kill = record.kill.lock().await;
         let mut gate = self.0.gate.lock().unwrap();
         if let Some(error) = startup_error {
             record.readiness.send_replace(Some(Err(error)));
@@ -857,6 +883,49 @@ struct Control {
     last_activity: Option<Instant>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct RecordTest {
+    before_claim: TestPause,
+    start_return: TestPause,
+    before_terminal: TestPause,
+    spawn_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPause(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl TestPause {
+    pub(crate) fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        assert!(self
+            .0
+            .lock()
+            .unwrap()
+            .replace(Box::new(move || {
+                entered.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(12)).unwrap();
+            }))
+            .is_none());
+        (entered_rx, release)
+    }
+
+    pub(crate) fn reach(&self) {
+        let pause = self.0.lock().unwrap().take();
+        if let Some(pause) = pause {
+            tokio::task::block_in_place(pause);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopRequest {
     Kill,
@@ -868,6 +937,7 @@ pub(crate) struct Record {
     pub(crate) app: AppRef,
     pub(crate) service_id: Option<String>,
     pub(crate) live: Arc<AtomicBool>,
+    kill: tokio::sync::Mutex<()>,
     kill_accepted: AtomicBool,
     target: Option<HostTarget>,
     args: Vec<String>,
@@ -881,6 +951,8 @@ pub(crate) struct Record {
     readiness: watch::Sender<Option<Result<InstanceView>>>,
     terminal: watch::Sender<Option<Terminal>>,
     logs: Mutex<LogBuffer>,
+    #[cfg(test)]
+    test: RecordTest,
 }
 
 impl Record {
@@ -906,6 +978,16 @@ impl Record {
 
     pub(crate) fn service_id(&self) -> Option<&str> {
         self.service_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_terminal(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        self.test.before_terminal.arm()
     }
 
     pub(crate) fn state(&self) -> InstanceState {
@@ -1116,6 +1198,7 @@ impl Instances {
             app,
             service_id,
             live: Arc::new(AtomicBool::new(true)),
+            kill: tokio::sync::Mutex::new(()),
             kill_accepted: AtomicBool::new(false),
             target,
             args: app_args,
@@ -1139,6 +1222,8 @@ impl Instances {
             readiness: watch::channel(None).0,
             terminal: watch::channel(None).0,
             logs: Mutex::new(LogBuffer::default()),
+            #[cfg(test)]
+            test: RecordTest::default(),
         });
         if let Some(k) = &record.key {
             self.reusable.insert(k.clone(), id);
@@ -1386,6 +1471,8 @@ impl RuntimeAdapter for HostAdapter {
                 return Err(LaunchError::Cancelled);
             }
             // Final authorization and the one-shot OS spawn share this gate.
+            #[cfg(test)]
+            record.test.spawn_calls.fetch_add(1, Ordering::Relaxed);
             spawner.spawn(spec).map_err(|error| match error {
                 InstanceError::Startup(StartupError::SpawnFailed(message)) => {
                     LaunchError::SpawnFailed(message)
@@ -1520,7 +1607,7 @@ fn target_json(target: &HostTarget) -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{HostConfig, ProcessRecovery};
     use ipab_core_store::CommitRequest;
@@ -1540,6 +1627,10 @@ mod tests {
         let Some(path) = env::var_os(RENDEZVOUS) else {
             return;
         };
+        let mode = env::var(MODE);
+        if mode.as_deref() == Ok("exit-before-bootstrap") {
+            std::process::exit(9);
+        }
         let mut stdin = String::new();
         io::stdin().read_to_string(&mut stdin).unwrap();
         assert!(stdin.ends_with('\n'));
@@ -1552,7 +1643,7 @@ mod tests {
         assert_eq!(URL_SAFE_NO_PAD.decode(ticket).unwrap().len(), 32);
         assert!(!env::vars().any(|(_, value)| value.contains(ticket)));
         assert!(!env::args().any(|arg| arg.contains(ticket)));
-        if env::var(MODE).as_deref() == Ok("exit") {
+        if mode.as_deref() == Ok("exit") {
             io::stderr().write_all(b"fatal fixture detail\n").unwrap();
             std::process::exit(7);
         }
@@ -1585,13 +1676,22 @@ mod tests {
         let path = PathBuf::from(path);
         let pending = path.with_extension("writing");
         fs::write(&pending, stdin).unwrap();
-        fs::rename(pending, path).unwrap();
+        fs::rename(&pending, path).unwrap();
+        if mode.as_deref() == Ok("exit-after-hello") {
+            let exit = pending.with_extension("exit");
+            let start = std::time::Instant::now();
+            while !exit.exists() {
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
         loop {
             std::thread::park();
         }
     }
 
-    struct StateDir(PathBuf);
+    pub(crate) struct StateDir(pub(crate) PathBuf);
 
     impl Drop for StateDir {
         fn drop(&mut self) {
@@ -1632,8 +1732,14 @@ mod tests {
             .clone()
     }
 
-    async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
-        time::timeout(Duration::from_secs(12), async {
+    pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
+        time::timeout(Duration::from_secs(12), f)
+            .await
+            .expect("fixture condition not observed")
+    }
+
+    pub(crate) async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
+        bounded(async {
             loop {
                 if let Some(result) = condition() {
                     return result;
@@ -1642,26 +1748,56 @@ mod tests {
             }
         })
         .await
-        .expect("fixture condition not observed")
     }
 
-    async fn fixture_host() -> (StateDir, Host, PathBuf, Arc<AtomicUsize>) {
+    pub(crate) async fn fixture_host() -> (StateDir, Host, PathBuf, Arc<AtomicUsize>) {
+        fixture_host_with_runtime(|_| Ok(())).await
+    }
+
+    pub(crate) async fn fixture_host_with_runtime(
+        runtime: impl Fn(&LaunchContext) -> std::result::Result<(), LaunchError> + Send + Sync + 'static,
+    ) -> (StateDir, Host, PathBuf, Arc<AtomicUsize>) {
+        fixture_host_config(runtime, |_| {}).await
+    }
+
+    async fn fixture_host_config(
+        runtime: impl Fn(&LaunchContext) -> std::result::Result<(), LaunchError> + Send + Sync + 'static,
+        configure: impl FnOnce(&mut HostConfig),
+    ) -> (StateDir, Host, PathBuf, Arc<AtomicUsize>) {
         let state = StateDir(
             env::current_dir()
                 .unwrap()
                 .join(format!("host-lifecycle-{}", Uuid::new_v4())),
         );
         let rendezvous = state.0.join("fixture-handshake");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let policy = fixture_runtime(&rendezvous, launches.clone(), runtime);
+        let mut config = HostConfig::new(state.0.clone());
+        configure(&mut config);
+        let host = Host::recover(config, ProcessRecovery::ConfirmedConverged)
+            .unwrap()
+            .activate("test-only-endpoint".into(), policy)
+            .unwrap();
+        host.install_app("fixture".into(), app_bundle(&host.0.store))
+            .await
+            .unwrap();
+        (state, host, rendezvous, launches)
+    }
+
+    pub(crate) fn fixture_runtime(
+        rendezvous: &std::path::Path,
+        launches: Arc<AtomicUsize>,
+        runtime: impl Fn(&LaunchContext) -> std::result::Result<(), LaunchError> + Send + Sync + 'static,
+    ) -> Arc<RuntimePolicy> {
         let fixture_file = rendezvous.to_str().unwrap().to_owned();
         let executable = env::current_exe().unwrap();
-        let launches = Arc::new(AtomicUsize::new(0));
-        let counted = launches.clone();
-        let runtime: Arc<RuntimePolicy> = Arc::new(move |ctx| {
+        Arc::new(move |ctx| {
             assert_eq!(
                 fs::read(&ctx.entry_path).unwrap(),
                 b"fixture executable selector"
             );
-            counted.fetch_add(1, Ordering::Relaxed);
+            launches.fetch_add(1, Ordering::Relaxed);
+            runtime(ctx)?;
             Ok(CommandSpec {
                 program: executable.clone(),
                 args: vec![
@@ -1678,18 +1814,7 @@ mod tests {
                 ]
                 .into(),
             })
-        });
-        let host = Host::recover(
-            HostConfig::new(state.0.clone()),
-            ProcessRecovery::ConfirmedConverged,
-        )
-        .unwrap()
-        .activate("test-only-endpoint".into(), runtime)
-        .unwrap();
-        host.install_app("fixture".into(), app_bundle(&host.0.store))
-            .await
-            .unwrap();
-        (state, host, rendezvous, launches)
+        })
     }
 
     fn launch() -> LaunchTarget {
@@ -1699,10 +1824,274 @@ mod tests {
         }
     }
 
-    async fn bootstrap_ticket(rendezvous: &std::path::Path) -> String {
+    pub(crate) async fn bootstrap_ticket(rendezvous: &std::path::Path) -> String {
         let bootstrap: serde_json::Value =
             serde_json::from_slice(&until(|| fs::read(rendezvous).ok()).await).unwrap();
         bootstrap["ticket"].as_str().unwrap().to_owned()
+    }
+
+    pub(crate) async fn start_fixture(
+        host: &Host,
+        rendezvous: &std::path::Path,
+        args: Vec<String>,
+    ) -> (Arc<Record>, Connection) {
+        let start = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                host.instance_start(
+                    launch(),
+                    StartOptions {
+                        app_args: args,
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let ticket = bootstrap_ticket(rendezvous).await;
+        let connection = host.open_connection().unwrap();
+        let id = host
+            .instance_hello(connection, &ticket)
+            .unwrap()
+            .instance
+            .instance_id;
+        assert_eq!(
+            bounded(start).await.unwrap().unwrap().instance.instance_id,
+            id
+        );
+        (host.gate().unwrap().instances.get(id).unwrap(), connection)
+    }
+
+    fn preregister_fixture(host: &Host, args: Vec<String>) -> Arc<Record> {
+        let mut gate = host.gate().unwrap();
+        let app = gate.apps.lookup("fixture").unwrap().clone();
+        gate.instances
+            .preregister(app, None, args, Some(0), Reuse::Prefer, None)
+            .unwrap()
+            .0
+    }
+
+    async fn begin_fixture_uninstall(
+        host: &Host,
+        record: &Record,
+    ) -> watch::Receiver<Option<Result<crate::Uninstalled>>> {
+        let host = host.clone();
+        let result = crate::blocking(move || host.begin_uninstall("fixture".into()))
+            .await
+            .unwrap();
+        assert!(result.borrow().is_none());
+        assert!(record.terminal.borrow().is_none());
+        assert_eq!(record.state(), InstanceState::Stopping);
+        result
+    }
+
+    async fn verify_uninstalled(
+        host: &Host,
+        record: &Record,
+        mut cleanup: watch::Receiver<Option<Result<crate::Uninstalled>>>,
+        expected_killed: usize,
+        expected_spawns: usize,
+    ) -> Terminal {
+        let result = bounded(cleanup.wait_for(Option::is_some)).await.unwrap();
+        let result = result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(result.killed_instances, expected_killed);
+        assert_eq!(result.uninstalled_generation, record.app.generation);
+        assert_eq!(
+            record.test.spawn_calls.load(Ordering::Relaxed),
+            expected_spawns
+        );
+        {
+            let gate = host.gate().unwrap();
+            assert!(gate.instances.for_app(&record.app).is_empty());
+            assert!(!gate.instances.callbacks.load().contains_key(&record.id));
+            assert!(!gate.instances.reusable.values().any(|id| *id == record.id));
+            assert!(gate.instances.stopped.contains(&record.id));
+        }
+        assert!(matches!(
+            host.0.manager.inspect(record.id),
+            Err(InstanceError::NotFound(_))
+        ));
+        bounded(record.wait_terminal()).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uninstall_revokes_final_authorization_before_any_spawn_call() {
+        let runtime = Arc::new(TestPause::default());
+        let (at_authorization, release) = runtime.arm();
+        let (_state, host, _, _) = fixture_host_with_runtime(move |_| {
+            runtime.reach();
+            Ok(())
+        })
+        .await;
+        let record = preregister_fixture(&host, vec![]);
+        host.dispatch_start(record.clone());
+        bounded(at_authorization).await.unwrap();
+        assert!(host.0.manager.inspect(record.id).is_ok());
+        assert_eq!(record.test.spawn_calls.load(Ordering::Relaxed), 0);
+        let cleanup = begin_fixture_uninstall(&host, &record).await;
+        until(|| record.kill_accepted.load(Ordering::Acquire).then_some(())).await;
+        assert!(cleanup.borrow().is_none());
+        let duplicate = begin_fixture_uninstall(&host, &record).await;
+        assert!(cleanup.same_channel(&duplicate));
+        release.send(()).unwrap();
+        let terminal = verify_uninstalled(&host, &record, cleanup, 1, 0).await;
+        assert_eq!(
+            duplicate
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .killed_instances,
+            1
+        );
+        assert_eq!(terminal.reason, ExitReason::Cancelled);
+        assert!(matches!(record.wait_ready().await, Err(Error::Stopped)));
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uninstall_cancels_unclaimed_slot_without_l0_admission() {
+        let (_state, host, _, _) = fixture_host().await;
+        let record = preregister_fixture(&host, vec![]);
+        let (unclaimed, release) = record.test.before_claim.arm();
+        host.dispatch_start(record.clone());
+        bounded(unclaimed).await.unwrap();
+        let cleanup = begin_fixture_uninstall(&host, &record).await;
+        assert!(!record.control.lock().unwrap().claimed);
+        assert!(host.0.manager.inspect(record.id).is_err());
+        release.send(()).unwrap();
+        let terminal = verify_uninstalled(&host, &record, cleanup, 0, 0).await;
+        assert_eq!(terminal.reason, ExitReason::Cancelled);
+        assert!(record.l0_exit.get().is_none());
+        assert!(matches!(record.wait_ready().await, Err(Error::Stopped)));
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uninstall_waits_for_real_synchronous_start_error_without_counting_it() {
+        let (_state, host, rendezvous, _) = fixture_host_config(
+            |_| Ok(()),
+            |config| config.instances.max_active_instances = 1,
+        )
+        .await;
+        let (occupied, _) = start_fixture(&host, &rendezvous, vec![]).await;
+        let record = preregister_fixture(&host, vec!["rejected".into()]);
+        let (start_return, release) = record.test.start_return.arm();
+        host.dispatch_start(record.clone());
+        bounded(start_return).await.unwrap();
+        assert!(record.control.lock().unwrap().claimed);
+        assert!(host.0.manager.inspect(occupied.id).is_ok());
+        assert!(host.0.manager.inspect(record.id).is_err());
+        let cleanup = begin_fixture_uninstall(&host, &record).await;
+        bounded(occupied.wait_terminal()).await;
+        assert!(cleanup.borrow().is_none());
+        release.send(()).unwrap();
+        let terminal = verify_uninstalled(&host, &record, cleanup, 1, 0).await;
+        assert!(matches!(terminal.reason, ExitReason::LaunchFailed(_)));
+        assert_eq!(record.wait_ready().await.unwrap_err(), Error::Capacity);
+        assert!(record.l0_exit.get().is_none());
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uninstall_waits_for_host_terminal_after_real_normal_exit() {
+        let (_state, host, rendezvous, _) = fixture_host().await;
+        let (record, _) = start_fixture(&host, &rendezvous, vec!["exit-after-hello".into()]).await;
+        let (exited, release) = record.pause_terminal();
+        fs::write(rendezvous.with_extension("exit"), []).unwrap();
+        bounded(exited).await.unwrap();
+        assert_eq!(record.l0_exit.get(), Some(&ExitReason::Code(0)));
+        let cleanup = begin_fixture_uninstall(&host, &record).await;
+        release.send(()).unwrap();
+        let terminal = verify_uninstalled(&host, &record, cleanup, 0, 1).await;
+        assert_eq!(terminal.reason, ExitReason::Code(0));
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uninstall_waits_when_on_exit_precedes_host_start_return() {
+        let (_state, host, _, _) = fixture_host().await;
+        let record = preregister_fixture(&host, vec!["exit-before-bootstrap".into()]);
+        let (start_return, release) = record.test.start_return.arm();
+        host.dispatch_start(record.clone());
+        bounded(start_return).await.unwrap();
+        until(|| record.l0_exit.get().cloned()).await;
+        assert_eq!(record.l0_exit.get(), Some(&ExitReason::Code(9)));
+        assert!(!record.control.lock().unwrap().accepted);
+        let cleanup = begin_fixture_uninstall(&host, &record).await;
+        release.send(()).unwrap();
+        let terminal = verify_uninstalled(&host, &record, cleanup, 0, 1).await;
+        assert_eq!(terminal.reason, ExitReason::Code(9));
+        assert!(matches!(
+            record.wait_ready().await,
+            Err(Error::Startup { .. })
+        ));
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn managed_disconnect_invalidates_instance_and_service_before_terminal() {
+        use crate::{AuthorityMessage, EventTopic, ServicePut, ServiceRuntime};
+
+        let (_state, host, rendezvous, _) = fixture_host().await;
+        host.service_set(ServicePut {
+            service_id: "unit".into(),
+            title: None,
+            description: None,
+            app_id: "fixture".into(),
+            app_args: vec![],
+            enabled: true,
+            expected_rev: None,
+        })
+        .unwrap();
+        let ticket = bootstrap_ticket(&rendezvous).await;
+        let managed = host.open_connection().unwrap();
+        let id = host
+            .instance_hello(managed, &ticket)
+            .unwrap()
+            .instance
+            .instance_id;
+        let record = host.gate().unwrap().instances.get(id).unwrap();
+        let (at_terminal, release) = record.pause_terminal();
+        assert_eq!(
+            host.service_get("unit").unwrap().value.runtime,
+            ServiceRuntime::Running(id.to_string())
+        );
+        let subscribe = |topic| {
+            let client = host.open_connection().unwrap();
+            host.subscribe_authority(client, None, Some(vec![topic]))
+                .unwrap()
+                .value
+        };
+        let mut instance = subscribe(EventTopic::Instance {
+            instance_id: Some(id),
+        });
+        let mut service = subscribe(EventTopic::Service);
+        host.close_connection(managed);
+        bounded(at_terminal).await.unwrap();
+        assert!(record.terminal.borrow().is_none());
+        assert!(matches!(
+            bounded(instance.recv()).await,
+            Some(AuthorityMessage::Event {event, ..})
+                if matches!(&*event, Event::Instance {instance_id} if *instance_id == id)
+        ));
+        assert!(matches!(
+            bounded(service.recv()).await,
+            Some(AuthorityMessage::Event {event, ..})
+                if matches!(&*event, Event::Service {service_id, ..} if service_id == "unit")
+        ));
+        assert_eq!(
+            host.instance_get(id, false).unwrap().value.state,
+            InstanceState::Stopping
+        );
+        assert_eq!(
+            host.service_get("unit").unwrap().value.runtime,
+            ServiceRuntime::Stopping(id.to_string())
+        );
+        release.send(()).unwrap();
+        bounded(record.wait_terminal()).await;
+        host.shutdown().await.unwrap();
     }
 
     #[test]

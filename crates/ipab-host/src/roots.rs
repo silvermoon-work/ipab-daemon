@@ -67,6 +67,15 @@ pub(crate) struct Roots {
     gates: [Mutex<()>; 3],
     leases: Arc<Mutex<HashMap<RootId, Lease>>>,
     quarantine: Vec<RootId>,
+    #[cfg(test)]
+    write_test: WriteTest,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WriteTest {
+    before_app_gate: crate::instances::TestPause,
+    with_both_gates: crate::instances::TestPause,
 }
 
 impl Roots {
@@ -178,6 +187,8 @@ pub(crate) fn recover(store: &ContentStore, db: &mut Db) -> Result<(Roots, bool)
             gates: Default::default(),
             leases: Arc::new(Mutex::new(leases)),
             quarantine,
+            #[cfg(test)]
+            write_test: WriteTest::default(),
         },
         ready,
     ))
@@ -355,6 +366,8 @@ impl Host {
             return Err(Error::Forbidden);
         }
         self.0.events.cursor()?;
+        #[cfg(test)]
+        self.0.roots.write_test.before_app_gate.reach();
         let mut gate = self.gate()?;
         self.ensure_open(&gate)?;
         gate.instances.consume_packet(connection)?;
@@ -365,6 +378,8 @@ impl Host {
                 if !record.live.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::Forbidden);
                 }
+                #[cfg(test)]
+                self.0.roots.write_test.with_both_gates.reach();
                 self.commit_root(root, expected, changes)
             }
             None => {
@@ -587,4 +602,128 @@ pub(crate) fn page_offset(query: &str, token: Option<&str>) -> Result<usize> {
         .ok()
         .filter(|n| *n > 0 && *n as u64 <= MAX_INTEGER)
         .ok_or(Error::InvalidPageCursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::instances::tests::{bounded, fixture_host, start_fixture};
+
+    fn queued_write(
+        host: &Host,
+        connection: Connection,
+    ) -> tokio::task::JoinHandle<Result<CommitOutcome>> {
+        let host = host.clone();
+        tokio::spawn(async move {
+            host.write(
+                connection,
+                WritableRoot::Local,
+                None,
+                vec![Change::Mkdir {
+                    path: ContentPath::parse("/managed-write").unwrap(),
+                }],
+            )
+            .await
+        })
+    }
+
+    fn assert_intent_persisted(host: &Host, app: &crate::AppRef) {
+        let durable: (u64, String) = host
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT generation,cid FROM uninstalling WHERE app_id=?1",
+                [&app.app_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(durable, (app.generation, app.app_cid.to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn managed_write_holding_both_gates_commits_before_queued_uninstall() {
+        let (_state, host, rendezvous, _) = fixture_host().await;
+        let (record, connection) = start_fixture(&host, &rendezvous, vec![]).await;
+        let (terminal, release_terminal) = record.pause_terminal();
+        let (both_gates, release_write) = host.0.roots.write_test.with_both_gates.arm();
+        let write = queued_write(&host, connection);
+        bounded(both_gates).await.unwrap();
+        assert!(host.0.roots.gates[RootName::Local as usize]
+            .try_lock()
+            .is_err());
+        let target = HostTarget::root(RootName::Local, "/managed-write").unwrap();
+        assert!(matches!(host.stat(&target), Err(Error::ContentNotFound)));
+
+        let (queued, entered) = tokio::sync::oneshot::channel();
+        let uninstall = {
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || {
+                assert!(host.0.gate.try_lock().is_err());
+                queued.send(()).unwrap();
+                host.begin_uninstall("fixture".into())
+            })
+        };
+        bounded(entered).await.unwrap();
+        assert!(!uninstall.is_finished());
+        release_write.send(()).unwrap();
+        let mut cleanup = bounded(uninstall).await.unwrap().unwrap();
+        let committed = bounded(write).await.unwrap().unwrap();
+        bounded(terminal).await.unwrap();
+        assert!(cleanup.borrow().is_none());
+        assert_intent_persisted(&host, &record.app);
+        assert_eq!(
+            host.capture(&target).unwrap().origin_cid(),
+            committed.head_cid()
+        );
+        release_terminal.send(()).unwrap();
+        let result = bounded(cleanup.wait_for(Option::is_some)).await.unwrap();
+        assert_eq!(
+            result.as_ref().unwrap().as_ref().unwrap().killed_instances,
+            1
+        );
+        assert_eq!(
+            host.capture(&target).unwrap().origin_cid(),
+            committed.head_cid()
+        );
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn durable_uninstall_intent_rejects_already_queued_managed_write() {
+        let (_state, host, rendezvous, _) = fixture_host().await;
+        let (record, connection) = start_fixture(&host, &rendezvous, vec![]).await;
+        let (terminal, release_terminal) = record.pause_terminal();
+        let local = HostTarget::root(RootName::Local, "/").unwrap();
+        let original = host.capture(&local).unwrap().origin_cid().clone();
+        let (queued, release_write) = host.0.roots.write_test.before_app_gate.arm();
+        let write = queued_write(&host, connection);
+        bounded(queued).await.unwrap();
+        let mut cleanup = {
+            let host = host.clone();
+            crate::blocking(move || host.begin_uninstall("fixture".into()))
+                .await
+                .unwrap()
+        };
+        assert_intent_persisted(&host, &record.app);
+        assert!(cleanup.borrow().is_none());
+        assert!(!write.is_finished());
+        release_write.send(()).unwrap();
+        assert!(matches!(
+            bounded(write).await.unwrap(),
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(host.capture(&local).unwrap().origin_cid(), &original);
+        assert!(matches!(
+            host.stat(&HostTarget::root(RootName::Local, "/managed-write").unwrap()),
+            Err(Error::ContentNotFound)
+        ));
+        bounded(terminal).await.unwrap();
+        release_terminal.send(()).unwrap();
+        let result = bounded(cleanup.wait_for(Option::is_some)).await.unwrap();
+        assert_eq!(
+            result.as_ref().unwrap().as_ref().unwrap().killed_instances,
+            1
+        );
+        host.shutdown().await.unwrap();
+    }
 }

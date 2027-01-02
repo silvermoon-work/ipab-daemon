@@ -367,6 +367,75 @@ fn service(app: &str) -> ServicePut {
 }
 
 #[tokio::test]
+async fn registry_exact_budget_validates_members_and_only_explicit_delete_removes_binding() {
+    let state = tempfile::tempdir().unwrap();
+    let host = host(state.path());
+    let cid = make_bundle(&host).await;
+    let artifact_tid = match host
+        .stat(&HostTarget::cid(cid.clone()))
+        .unwrap()
+        .value
+        .details
+    {
+        NodeDetails::Bundle(info) => info.tid,
+        _ => panic!("expected bundle"),
+    };
+    let mut app_ids = Vec::new();
+    for n in 0..64 {
+        let id = format!("app-{n:02}");
+        host.install_app(id.clone(), cid.clone()).await.unwrap();
+        app_ids.push(id);
+    }
+    let input = RegistryPut {
+        artifact_tid: artifact_tid.clone(),
+        title: None,
+        description: Some(String::new()),
+        app_ids,
+        default_app_id: Some("app-63".into()),
+        expected_rev: None,
+    };
+    let first = host.registry_set(input.clone()).unwrap().value;
+    assert_eq!(first.app_ids.len(), 64);
+    let mut next = first.clone();
+    next.rev += 1;
+    let remaining = 8192 - crate::encoded_size(&next).unwrap();
+    let mut exact = input.clone();
+    exact.description = Some("x".repeat(remaining));
+    exact.expected_rev = Some(first.rev);
+    let exact = host.registry_set(exact).unwrap().value;
+    assert_eq!(crate::encoded_size(&exact).unwrap(), 8192);
+
+    let mut too_big = input.clone();
+    too_big.description = Some("x".repeat(remaining + 1));
+    assert_eq!(host.registry_set(too_big), Err(Error::Limit));
+    let mut empty = input.clone();
+    empty.app_ids.clear();
+    assert_eq!(host.registry_set(empty), Err(Error::Invalid("appIds")));
+    let mut wrong_default = input.clone();
+    wrong_default.default_app_id = Some("unlisted".into());
+    assert_eq!(
+        host.registry_set(wrong_default),
+        Err(Error::Invalid("defaultAppId"))
+    );
+    let mut missing = input;
+    missing.app_ids[0] = "not-installed".into();
+    assert_eq!(host.registry_set(missing), Err(Error::NotInstalled));
+    assert_eq!(host.registry_get(&artifact_tid).unwrap().value, exact);
+    assert!(matches!(
+        host.registry_delete(artifact_tid.clone(), Some(first.rev)),
+        Err(Error::RevisionMismatch { .. })
+    ));
+    host.registry_delete(artifact_tid.clone(), Some(exact.rev))
+        .unwrap();
+    assert_eq!(host.registry_get(&artifact_tid), Err(Error::NotFound));
+    assert_eq!(
+        host.registry_delete(artifact_tid, None),
+        Err(Error::NotFound)
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn generation_exhaustion_does_not_change_the_app_folder() {
     let state = tempfile::tempdir().unwrap();
     let host = host(state.path());
@@ -671,35 +740,55 @@ async fn uninstall_intent_denies_admission_and_waits_for_launch_worker_to_conver
         )
         .unwrap();
     let cid = make_bundle(&host).await;
-    let a = host
+    let installed = host
         .install_app("app".into(), cid.clone())
         .await
         .unwrap()
-        .value
-        .app;
+        .value;
+    let a = installed.app;
+    let binding = bind(&a, &a, &installed.bundle.tid);
+    host.registry_set(binding.clone()).unwrap();
     let connection = host.open_connection().unwrap();
     let mut authority = host
         .subscribe_authority(connection, None, Some(vec![crate::EventTopic::App]))
         .unwrap()
         .value;
-    let start = {
-        let host = host.clone();
-        tokio::spawn(async move {
-            host.instance_start(
-                crate::LaunchTarget::App {
-                    app_id: "app".into(),
-                    target: None,
-                },
-                Default::default(),
-            )
-            .await
-        })
-    };
+    let mut put = service("app");
+    put.enabled = true;
+    host.service_set(put).unwrap();
     tokio::time::timeout(Duration::from_secs(10), entered_rx)
         .await
         .unwrap()
         .unwrap();
     let record = host.gate().unwrap().instances.for_app(&a).pop().unwrap();
+    // Wait for the publisher to pass the registration events before subscribing.
+    host.0.events.emit(crate::Event::App {
+        app_id: "test-registration-fence".into(),
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(authority.recv().await.unwrap(), crate::AuthorityMessage::Event {event,..}
+                if matches!(event.as_ref(), crate::Event::App {app_id} if app_id == "test-registration-fence")) { break; }
+        }
+    }).await.unwrap();
+    let mut registry = host
+        .subscribe_authority(connection, None, Some(vec![crate::EventTopic::Registry]))
+        .unwrap()
+        .value;
+    let mut instances = host
+        .subscribe_authority(
+            connection,
+            None,
+            Some(vec![crate::EventTopic::Instance {
+                instance_id: Some(record.id),
+            }]),
+        )
+        .unwrap()
+        .value;
+    let mut services = host
+        .subscribe_authority(connection, None, Some(vec![crate::EventTopic::Service]))
+        .unwrap()
+        .value;
     let uninstall = {
         let host = host.clone();
         tokio::spawn(async move { host.uninstall_app("app".into()).await })
@@ -715,11 +804,35 @@ async fn uninstall_intent_denies_admission_and_waits_for_launch_worker_to_conver
     .await
     .unwrap();
     assert!(!uninstall.is_finished());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert!(matches!(registry.recv().await, Some(crate::AuthorityMessage::Event {event,..})
+            if matches!(event.as_ref(), crate::Event::Registry {artifact_tid,..} if artifact_tid == &installed.bundle.tid)));
+        assert_eq!(host.registry_get(&installed.bundle.tid), Err(Error::NotFound));
+        assert!(matches!(instances.recv().await, Some(crate::AuthorityMessage::Event {event,..})
+            if matches!(event.as_ref(), crate::Event::Instance {instance_id} if *instance_id == record.id)));
+        assert_eq!(host.instance_get(record.id, false).unwrap().value.state, ipab_core_types::InstanceState::Stopping);
+        assert!(matches!(services.recv().await, Some(crate::AuthorityMessage::Event {event,..})
+            if matches!(event.as_ref(), crate::Event::Service {service_id,..} if service_id == "unit")));
+        assert_eq!(host.service_get("unit").unwrap().value.runtime, ServiceRuntime::Stopping(record.id.to_string()));
+    }).await.unwrap();
+    assert!(!uninstall.is_finished());
+    let config_revision = || {
+        host.db()
+            .unwrap()
+            .query_row("SELECT rev FROM config_rev WHERE singleton=1", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap()
+    };
+    let before = config_revision();
     assert_eq!(
         host.install_app("app".into(), cid).await,
         Err(Error::Uninstalling)
     );
     assert_eq!(host.service_set(service("app")), Err(Error::Uninstalling));
+    assert_eq!(host.service_enable("unit", false), Err(Error::Uninstalling));
+    assert_eq!(host.registry_set(binding), Err(Error::Uninstalling));
+    assert_eq!(config_revision(), before);
     assert!(matches!(
         host.instance_start(
             crate::LaunchTarget::App {
@@ -752,7 +865,6 @@ async fn uninstall_intent_denies_admission_and_waits_for_launch_worker_to_conver
         Ok(&result),
     );
     assert_eq!(result.uninstalled_generation, a.generation);
-    assert!(matches!(start.await.unwrap(), Err(Error::Stopped)));
     assert_eq!(
         record.wait_terminal().await.reason,
         ipab_core_types::ExitReason::Cancelled

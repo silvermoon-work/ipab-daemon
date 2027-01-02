@@ -249,6 +249,10 @@ impl Shared {
 }
 
 impl EventBus {
+    pub(crate) fn mark_gap(&self) {
+        self.shared.mark_gap();
+    }
+
     pub fn open(db_path: &Path, config: EventConfig) -> Result<Self> {
         Self::open_with_reserve_hook(db_path, config, || {})
     }
@@ -817,13 +821,19 @@ mod tests {
         bus.emit(service.clone());
         bus.emit(instance.clone());
         assert_eq!(next(&mut all).await, message(baseline + 2, app("editor")));
-        assert_eq!(next(&mut all).await, message(baseline + 3, registry));
-        assert_eq!(next(&mut all).await, message(baseline + 4, service));
+        assert_eq!(
+            next(&mut all).await,
+            message(baseline + 3, registry.clone())
+        );
+        assert_eq!(next(&mut all).await, message(baseline + 4, service.clone()));
         assert_eq!(
             next(&mut all).await,
             message(baseline + 5, instance.clone())
         );
-        assert_eq!(next(&mut filtered).await, message(baseline + 5, instance));
+        assert_eq!(
+            next(&mut filtered).await,
+            message(baseline + 5, instance.clone())
+        );
 
         assert!(matches!(
             bus.subscribe(Some(baseline), None),
@@ -837,6 +847,12 @@ mod tests {
         assert_eq!(next(&mut edge).await, message(baseline + 2, app("editor")));
         let mut live = bus.subscribe(Some(baseline + 5), None).unwrap();
         assert_eq!(live.try_recv(), None);
+        bus.emit(app("live"));
+        assert_eq!(next(&mut live).await, message(baseline + 6, app("live")));
+        assert_eq!(next(&mut edge).await, message(baseline + 3, registry));
+        assert_eq!(next(&mut edge).await, message(baseline + 4, service));
+        assert_eq!(next(&mut edge).await, message(baseline + 5, instance));
+        assert_eq!(next(&mut edge).await, message(baseline + 6, app("live")));
         assert!(matches!(
             live.slow_consumer(),
             Some(AuthorityMessage::Resync {

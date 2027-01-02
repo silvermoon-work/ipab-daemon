@@ -10,6 +10,7 @@ use rusqlite::{params, Connection as Db, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
     sync::Arc,
     time::Duration,
 };
@@ -309,7 +310,7 @@ pub struct ServicePut {
     pub expected_rev: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", content = "activeInstanceId", rename_all = "camelCase")]
 pub enum ServiceRuntime {
     Stopped,
@@ -319,7 +320,7 @@ pub enum ServiceRuntime {
     Stopping(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
     pub service_id: String,
@@ -352,6 +353,54 @@ struct Service {
     rev: u64,
 }
 
+const SERVICE_CONFIG_BYTES: usize = 48 * 1024;
+const SERVICE_REASON_BYTES: usize = 2 * 1024;
+
+// The 48 KiB configuration budget applies to the normalized user configuration,
+// not the control switch, the CAS precondition or host-assigned metadata. The
+// latter fits into the remaining 16 KiB of the full view: a bounded exit reason
+// plus fixed field names, one UUID, booleans and bounded integers (< 1 KiB).
+// This leaves boundary PUTs stoppable without truncating their configuration.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceConfig<'a> {
+    service_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    app_id: &'a str,
+    app_args: &'a [String],
+}
+
+impl<'a> From<&'a ServicePut> for ServiceConfig<'a> {
+    fn from(put: &'a ServicePut) -> Self {
+        Self {
+            service_id: &put.service_id,
+            title: put.title.as_deref(),
+            description: put.description.as_deref(),
+            app_id: &put.app_id,
+            app_args: &put.app_args,
+        }
+    }
+}
+
+fn bounded_exit_reason(reason: &str) -> &str {
+    let mut remaining = SERVICE_REASON_BYTES - 2; // JSON string delimiters
+    for (start, ch) in reason.char_indices() {
+        let encoded_len = match ch {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        match remaining.checked_sub(encoded_len) {
+            Some(left) => remaining = left,
+            None => return &reason[..start],
+        }
+    }
+    reason
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RestartPolicy {
     pub max_failures: u32,
@@ -371,7 +420,13 @@ impl Default for RestartPolicy {
 pub(crate) struct Services {
     slots: HashMap<String, ServiceSlot>,
     next_epoch: u64,
+    list_hasher: RandomState,
+    #[cfg(test)]
+    retry_checkpoint: Option<RetryCheckpoint>,
 }
+
+#[cfg(test)]
+type RetryCheckpoint = Arc<dyn Fn(&str, u64) -> Box<dyn FnOnce()> + Send + Sync>;
 
 #[derive(Default)]
 struct ServiceSlot {
@@ -455,11 +510,14 @@ impl Host {
             let gate = self.gate()?;
             self.ensure_open(&gate)?;
             let db = self.db()?;
-            let key = list_key(&db, "services", &gate.apps)?;
-            let list = db::all_json::<Service>(&db, SERVICE_ALL)?
+            let list: Vec<_> = db::all_json::<Service>(&db, SERVICE_ALL)?
                 .into_iter()
                 .map(|(id, row)| service_view(&id, &row, gate.services.slots.get(&id)))
                 .collect();
+            // Version the exact ordered projection being paged: instance liveness
+            // may change without a durable update or a new configuration CAS rev.
+            let version = gate.services.list_hasher.hash_one(&list);
+            let key = format!("services:{version}");
             crate::paginate(&key, limit, cursor, list)
         })
     }
@@ -487,6 +545,9 @@ impl Host {
         {
             return Err(Error::ServiceState);
         }
+        if encoded_size(&ServiceConfig::from(&input))? > SERVICE_CONFIG_BYTES {
+            return Err(Error::Limit);
+        }
         let mut row = previous.unwrap_or(Service {
             title: None,
             description: None,
@@ -505,20 +566,12 @@ impl Host {
         row.app_args = input.app_args;
         row.enabled = input.enabled;
         row.rev = db::new_rev(&tx)?;
-        let projected = service_view(id, &row, slot);
-        let mut shape = serde_json::to_value(&projected).map_err(|_| Error::Io)?;
-        let object = shape.as_object_mut().ok_or(Error::Io)?;
-        for key in ["runtime", "consecutiveFailures", "lastExitReason"] {
-            object.remove(key);
-        }
-        if encoded_size(&shape)? > 48 * 1024 {
-            return Err(Error::Limit);
-        }
         save_service(&tx, id, &row)?;
         tx.commit()?;
         drop(db);
-        self.apply_service_intent(&mut gate, id, &row, StopMode::default())?;
+        let applied = self.apply_service_intent(&mut gate, id, &row, StopMode::default());
         emit_service(self, id, row.rev);
+        applied?;
         Ok(Snapshot {
             cursor,
             value: service_view(id, &row, gate.services.slots.get(id)),
@@ -573,8 +626,9 @@ impl Host {
             slot.fault = false;
             slot.deadline = None;
         }
-        self.apply_service_intent(&mut gate, id, &row, mode)?;
+        let applied = self.apply_service_intent(&mut gate, id, &row, mode);
         emit_service(self, id, row.rev);
+        applied?;
         Ok(Snapshot {
             cursor,
             value: service_view(id, &row, gate.services.slots.get(id)),
@@ -641,6 +695,10 @@ impl Host {
         let weak = Arc::downgrade(&self.0);
         let key = id.to_owned();
         let rev = row.rev;
+        #[cfg(test)]
+        let checkpoint = slot
+            .deadline
+            .and_then(|_| gate.services.retry_checkpoint.clone());
         let (cancel, cancelled) = oneshot::channel();
         self.own_task(async move {
             tokio::select! {
@@ -649,10 +707,21 @@ impl Host {
                 _ = tokio::time::sleep_until(when) => {}
             }
             if let Some(host) = weak.upgrade().map(Host) {
-                if crate::blocking(move || host.reconcile_service(&key, rev, epoch))
-                    .await
-                    .is_err()
+                let events = host.clone();
+                if crate::blocking(move || {
+                    #[cfg(test)]
+                    let completion = checkpoint.map(|before| before(&key, epoch));
+                    let result = host.reconcile_service(&key, rev, epoch);
+                    #[cfg(test)]
+                    if let Some(done) = completion {
+                        done();
+                    }
+                    result
+                })
+                .await
+                .is_err()
                 {
+                    events.0.events.mark_gap();
                     eprintln!("ipab-host: service reconciliation failed");
                 }
             }
@@ -771,16 +840,14 @@ impl Host {
                 return Ok(None);
             };
             if row.deleting || !gate.apps.valid_generation(&row.app.id, row.app.generation) {
+                emit_service(self, id, row.rev);
                 return Ok(None);
             }
             if record.is_some_and(|record| row.app != Member::from(&record.app)) {
+                emit_service(self, id, row.rev);
                 return Ok(None);
             }
-            let mut end = reason.len().min(2048);
-            while !reason.is_char_boundary(end) {
-                end -= 1;
-            }
-            row.last_exit_reason = Some(reason[..end].to_owned());
+            row.last_exit_reason = Some(bounded_exit_reason(reason).to_owned());
             if !active_stop && !gate.closed {
                 if success {
                     row.failures = 0;
@@ -856,6 +923,9 @@ impl Host {
         let records: Vec<_> = slot.active.iter().cloned().collect();
         for record in &records {
             record.revoke();
+            self.0.events.emit(Event::Instance {
+                instance_id: record.id,
+            });
         }
         emit_service(self, &id, row.rev);
         let (send, receive) = watch::channel(None);
@@ -910,6 +980,13 @@ struct RunOutcome<'a> {
 }
 
 impl Services {
+    pub(crate) fn cancel_id(&mut self, id: &str) {
+        if let Some(slot) = self.slots.get_mut(id) {
+            slot.clear_timer();
+            slot.deadline = None;
+        }
+    }
+
     pub(crate) fn forget(&mut self, id: &str) {
         if let Some(mut slot) = self.slots.remove(id) {
             slot.clear_timer();
@@ -981,3 +1058,29 @@ pub(crate) fn clean_generation(tx: &Transaction<'_>, app: &AppRef) -> Result<Vec
         false,
     )
 }
+
+pub(crate) fn uninstall_invalidation(db: &Db, app: &AppRef) -> Result<Vec<Event>> {
+    let member = Member::from(app);
+    let mut events = Vec::new();
+    for (tid, row) in db::all_json::<Binding>(db, REGISTRY_ALL)? {
+        if row.members.contains(&member) {
+            events.push(Event::Registry {
+                artifact_tid: Cid::parse(&tid).map_err(|_| Error::Io)?,
+                rev: row.rev,
+            });
+        }
+    }
+    for (id, row) in db::all_json::<Service>(db, SERVICE_ALL)? {
+        if row.app == member {
+            events.push(Event::Service {
+                service_id: id,
+                rev: row.rev,
+            });
+        }
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod service_tests;

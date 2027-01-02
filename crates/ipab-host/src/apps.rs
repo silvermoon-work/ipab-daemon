@@ -137,8 +137,13 @@ fn root_target(root_id: RootId) -> Target {
     }
 }
 
+const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
+
 fn upload_metadata(store: &ContentStore, meta: &Metadata) -> Result<Cid> {
     let bytes = serde_json::to_vec(meta).map_err(|_| Error::Io)?;
+    if bytes.len() > MAX_METADATA_BYTES {
+        return Err(Error::Limit);
+    }
     Ok(store.upload_file(bytes.as_slice())?.cid)
 }
 
@@ -224,7 +229,7 @@ fn read_folder(store: &ContentStore, root: RootId) -> Result<Apps> {
     let folder = store.capture(&root_target(root))?;
     let meta_file = folder.child("meta.json")?.ok_or(Error::Io)?;
     let metadata: Metadata =
-        serde_json::from_slice(&meta_file.read_file_bounded(64 * 1024 * 1024)?)
+        serde_json::from_slice(&meta_file.read_file_bounded(MAX_METADATA_BYTES)?)
             .map_err(|_| Error::Io)?;
     if metadata.next_generation == 0 || metadata.next_generation > MAX_INTEGER {
         return Err(Error::Io);
@@ -462,25 +467,44 @@ impl Host {
         if let Some(existing) = gate.apps.cleanups.get(&id) {
             return Ok(existing.clone());
         }
-        let intent = if let Some(intent) = gate.apps.intents.get(&id) {
-            intent.clone()
+        let (intent, invalidations) = if let Some(intent) = gate.apps.intents.get(&id) {
+            (intent.clone(), None)
         } else {
             let app = gate.apps.lookup(&id)?.clone();
-            let written = self.db()?.execute(
-                "INSERT INTO uninstalling (app_id,generation,cid) VALUES (?1,?2,?3)",
-                params![id, app.generation, app.app_cid.as_str()],
-            );
+            let (written, events) = {
+                let db = self.db()?;
+                let events = config::uninstall_invalidation(&db, &app)?;
+                let written = db.execute(
+                    "INSERT INTO uninstalling (app_id,generation,cid) VALUES (?1,?2,?3)",
+                    params![id, app.generation, app.app_cid.as_str()],
+                );
+                (written, events)
+            };
             if written.is_err() {
                 self.fail_closed(&mut gate);
+                self.0.events.mark_gap();
                 return Err(Error::Io);
             }
             gate.apps.intents.insert(id.clone(), app.clone());
-            self.0.events.emit(Event::App { app_id: id.clone() });
-            app
+            (app, Some(events))
         };
         let records = gate.instances.for_app(&intent);
         for record in &records {
             record.revoke();
+            gate.relay.close_instance(record.id);
+            gate.broadcast.close_instance(record.id);
+            self.0.events.emit(Event::Instance {
+                instance_id: record.id,
+            });
+        }
+        if let Some(invalidations) = invalidations {
+            self.0.events.emit(Event::App { app_id: id.clone() });
+            for event in invalidations {
+                if let Event::Service { service_id, .. } = &event {
+                    gate.services.cancel_id(service_id);
+                }
+                self.0.events.emit(event);
+            }
         }
         let (send, receive) = watch::channel(None);
         gate.apps.cleanups.insert(id.clone(), receive.clone());
@@ -557,5 +581,74 @@ impl Host {
             uninstalled_generation: intent.generation,
             killed_instances: killed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uninstall_cid_precondition_preserves_mismatched_entry_and_intent() {
+        let state = tempfile::tempdir().unwrap();
+        let host = crate::tests::host(state.path());
+        let cid = crate::tests::make_bundle(&host).await;
+        let app = host
+            .install_app("app".into(), cid.clone())
+            .await
+            .unwrap()
+            .value
+            .app;
+        let root = host.0.roots.id(RootName::Applications);
+        let wrong = host.upload(b"different entry".as_slice()).unwrap().cid;
+        let original_meta = host.gate().unwrap().apps.meta_cid.clone();
+        {
+            let mut gate = host.gate().unwrap();
+            let commit = host
+                .0
+                .store
+                .commit(CommitRequest {
+                    root_id: root,
+                    expected_head_cid: Some(&gate.apps.head),
+                    changes: &[set(
+                        app_path("app"),
+                        wrong.clone(),
+                        WriteCondition::MustMatch(cid),
+                    )],
+                })
+                .unwrap();
+            // Refresh only the HEAD so the in-batch CID precondition decides.
+            gate.apps.head = commit.head_cid().clone();
+        }
+        assert_eq!(
+            host.uninstall_app("app".into()).await,
+            Err(Error::ConditionFailed)
+        );
+        let current = host.0.store.capture(&root_target(root)).unwrap();
+        assert_eq!(
+            current
+                .child("apps")
+                .unwrap()
+                .unwrap()
+                .child("app")
+                .unwrap()
+                .unwrap()
+                .cid(),
+            &wrong
+        );
+        assert_eq!(
+            current.child("meta.json").unwrap().unwrap().cid(),
+            &original_meta
+        );
+        assert_eq!(host.gate().unwrap().apps.intents.get("app"), Some(&app));
+        let db = host.db().unwrap();
+        let persisted: (u64, String) = db
+            .query_row(
+                "SELECT generation,cid FROM uninstalling WHERE app_id='app'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted, (app.generation, app.app_cid.to_string()));
     }
 }
