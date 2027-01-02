@@ -114,6 +114,25 @@ pub struct HostConfig {
     pub instances: InstanceConfig,
     pub events: EventConfig,
     pub restart: RestartPolicy,
+    #[cfg(feature = "test-checkpoints")]
+    pub checkpoints: TestCheckpoints,
+}
+
+#[cfg(feature = "test-checkpoints")]
+#[derive(Clone, Default)]
+pub struct TestCheckpoints(pub Option<Arc<TestCheckpoint>>);
+
+#[cfg(feature = "test-checkpoints")]
+pub type TestCheckpoint = dyn Fn(&str) -> std::io::Result<()> + Send + Sync;
+
+#[cfg(feature = "test-checkpoints")]
+impl TestCheckpoints {
+    fn reach(&self, name: &str) -> Result<()> {
+        if let Some(check) = &self.0 {
+            check(name)?;
+        }
+        Ok(())
+    }
 }
 
 impl HostConfig {
@@ -135,6 +154,8 @@ impl HostConfig {
             state_dir,
             events: Default::default(),
             restart: Default::default(),
+            #[cfg(feature = "test-checkpoints")]
+            checkpoints: Default::default(),
         }
     }
 }
@@ -161,6 +182,8 @@ pub struct RecoveredHost {
     apps: apps::Apps,
     staging_ttl: Duration,
     restart: RestartPolicy,
+    #[cfg(feature = "test-checkpoints")]
+    checkpoints: TestCheckpoints,
 }
 
 #[derive(Clone)]
@@ -180,6 +203,8 @@ pub(crate) struct Inner {
     pub outbound: tokio::sync::watch::Sender<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<()>,
+    #[cfg(feature = "test-checkpoints")]
+    checkpoints: TestCheckpoints,
 }
 
 pub(crate) struct Gate {
@@ -227,7 +252,14 @@ impl Host {
         let events = events::EventBus::open(&db_path, config.events)?;
         hook.bus.set(events.clone()).map_err(|_| Error::Io)?;
         let (roots, ready) = roots::recover(&store, &mut db)?;
-        let apps = apps::recover(&store, roots.id(RootName::Applications), &mut db, ready)?;
+        let apps = apps::recover(
+            &store,
+            roots.id(RootName::Applications),
+            &mut db,
+            ready,
+            #[cfg(feature = "test-checkpoints")]
+            &config.checkpoints,
+        )?;
         events.set_roots(roots.ids);
         fs::create_dir_all(&config.instances.workspace_root)?;
         Ok(RecoveredHost {
@@ -239,6 +271,8 @@ impl Host {
             apps,
             staging_ttl,
             restart: config.restart,
+            #[cfg(feature = "test-checkpoints")]
+            checkpoints: config.checkpoints,
         })
     }
 
@@ -370,6 +404,8 @@ impl RecoveredHost {
             outbound: tokio::sync::watch::channel(()).0,
             tasks: Mutex::new(Vec::new()),
             shutdown: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-checkpoints")]
+            checkpoints: self.checkpoints,
         }));
         adapter.attach(Arc::downgrade(&host.0));
         {

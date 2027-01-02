@@ -3,7 +3,7 @@ name: Rust CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'silvermoon/task-*']
 
 permissions:
   contents: read
@@ -14,13 +14,60 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install an owner-controlled Node executable for ipabd
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/ipabd-runtime"
+          install -m 700 "$(node -p process.execPath)" "$RUNNER_TEMP/ipabd-runtime/node"
+          echo "$RUNNER_TEMP/ipabd-runtime" >> "$GITHUB_PATH"
       - name: Install Rust 1.88.0
         run: |
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
           rustup override set 1.88.0
+      - run: rustc --version
+      - run: node --version
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - name: Run and verify the real-daemon E2E matrix
+        shell: pwsh
+        run: |
+          $results = cargo test -p ipabd --features test-checkpoints --test e2e 2>&1
+          $status = $LASTEXITCODE
+          $results | ForEach-Object { Write-Host $_ }
+          if ($status -ne 0) { exit $status }
+          $expected = @(
+            'ac01_endpoints_lock_and_graceful_shutdown',
+            'ac01_refuses_alias_and_rolls_back_partial_bind',
+            'ac02_corrupt_or_missing_supervision_fails_closed',
+            'faults::ac02_hard_crash_ordered_recovery_and_service_autostart',
+            'ac03_path_roundtrip_root_isolation_and_protection',
+            'ac04_stream_upload_download_range_car_and_cancellation',
+            'faults::ac05_uninstall_waits_for_trees_and_revokes_inflight_write',
+            'ac06_registry_resolution_and_revision',
+            'ac07_service_failed_reset_and_disabled_restart',
+            'ac08_instance_handshake_relay_logs_and_disconnect',
+            'ac09_event_replay_application_broadcast_and_resync'
+          )
+          if (!$IsWindows) { $expected += 'faults::ac02_unverifiable_group_retains_evidence_for_retry' }
+          foreach ($test in $expected) {
+            if (!($results -match "^test $test \.\.\. ok$")) { throw "E2E scenario did not execute: $test" }
+          }
+          if (!($results -match '0 failed; 0 ignored;')) { throw 'Unexpected E2E result counts' }
+      - name: Run workspace regressions
+        shell: pwsh
+        run: |
+          if ($IsMacOS) {
+            # RPC path fixtures must not traverse /var, which is a symlink on macOS.
+            $env:TMPDIR = & bash -c 'cd "$TMPDIR" && pwd -P'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo test --workspace
+          exit $LASTEXITCODE
+      - run: cargo build --release --bin ipabd

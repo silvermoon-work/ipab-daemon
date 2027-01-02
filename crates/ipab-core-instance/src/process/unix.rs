@@ -106,7 +106,11 @@ impl ManagedTree {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+        if error.raw_os_error() == Some(libc::ESRCH)
+            || (cfg!(target_os = "macos")
+                && error.raw_os_error() == Some(libc::EPERM)
+                && !crate::unix_process::group_has_live_members(self.pgid)?)
+        {
             Ok(())
         } else {
             Err(error)
@@ -127,6 +131,9 @@ impl ManagedTree {
 
     pub(crate) fn reap(&mut self) -> io::Result<Option<ExitReason>> {
         debug_assert!(self.killed);
+        if !self.exited()? || crate::unix_process::group_has_live_members(self.pgid)? {
+            return Ok(None);
+        }
         Ok(self.child.try_wait()?.map(|status| match status.code() {
             Some(code) => ExitReason::Code(code),
             None => ExitReason::Terminated {

@@ -422,6 +422,8 @@ impl Host {
         self.0.events.cursor()?;
         #[cfg(test)]
         self.0.roots.write_test.before_app_gate.reach();
+        #[cfg(feature = "test-checkpoints")]
+        self.0.checkpoints.reach("before-write")?;
         let mut gate = self.gate()?;
         self.ensure_open(&gate)?;
         gate.instances.consume_packet(connection)?;
