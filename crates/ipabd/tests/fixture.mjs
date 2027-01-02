@@ -18,7 +18,10 @@ let child;
 if (mode === "tree" || mode === "orphan") {
     child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
 }
-if (marker) fs.appendFileSync(marker, JSON.stringify({ pid: process.pid, child: child?.pid }) + "\n");
+if (marker) {
+    const monotonicMs = Number(process.hrtime.bigint() / 1_000_000n);
+    fs.appendFileSync(marker, JSON.stringify({ pid: process.pid, child: child?.pid, monotonicMs }) + "\n");
+}
 if (mode === "crash" && !fs.existsSync(flag)) process.exit(12);
 if (mode === "missing") {
     await delay(60_000);
@@ -94,6 +97,11 @@ const hello = await request("instance.hello", { ticket: mode === "invalid" ? "A"
 if (hello.error) {
     if (marker) fs.writeFileSync(marker + ".hello", String(hello.error.code));
     process.exit(15);
+}
+if (mode === "disconnect-probe") {
+    // Send only the already consumed ticket, over a test-only loopback channel to memory.
+    const probe = net.createConnection({ host: "127.0.0.1", port: Number(flag) }, () => probe.end(ticket));
+    probe.on("error", () => process.exit(16));
 }
 if (mode === "orphan") {
     while (!fs.existsSync(flag)) await delay(10);

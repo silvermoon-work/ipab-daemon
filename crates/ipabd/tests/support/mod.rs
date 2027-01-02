@@ -187,6 +187,10 @@ impl Case {
     }
 
     pub fn spawn(&self) -> Daemon {
+        self.spawn_with_stdio(Stdio::null(), Stdio::inherit())
+    }
+
+    pub fn spawn_with_stdio(&self, stdout: Stdio, stderr: Stdio) -> Daemon {
         native::prepare_console();
         let mut command = Command::new(env!("CARGO_BIN_EXE_ipabd"));
         command
@@ -195,7 +199,8 @@ impl Case {
             .kill_on_drop(true)
             .env("IPABD_TEST_CHECKPOINTS", &self.gates)
             .stdin(Stdio::null())
-            .stdout(Stdio::null());
+            .stdout(stdout)
+            .stderr(stderr);
         native::new_group(&mut command);
         Daemon(command.spawn().unwrap())
     }

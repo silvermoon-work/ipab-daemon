@@ -2,7 +2,7 @@ mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
-use std::{fs, io, path::Path, time::Duration};
+use std::{fs, io, path::Path, process::Stdio, time::Duration};
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -494,31 +494,53 @@ async fn ac07_service_failed_reset_and_disabled_restart() {
     let launches = case.path("launches");
     let healthy = case.path("healthy");
     let service = json!({"serviceId":"svc"});
-    let disabled = client
+    let original = case.path("original-launch");
+    client
         .ok(
             "service.set",
-            json!({"serviceId":"svc","appId":"fixture",
-        "appArgs":[launches,"crash",healthy]}),
+            json!({"serviceId":"svc","appId":"fixture","enabled":true,
+                "title":"original","description":"remove this","appArgs":[original]}),
         )
         .await;
-    assert_eq!(disabled["service"]["enabled"], false);
+    let running = service_state(&mut client, "svc", "running").await;
+    let old_pid = marker(&original)[0]["pid"].as_u64().unwrap() as u32;
+    assert!(is_live(old_pid));
+    client
+        .ok(
+            "service.set",
+            json!({"serviceId":"svc","appId":"fixture","expectedRev":running["rev"],
+                "appArgs":[launches,"crash",healthy]}),
+        )
+        .await;
+    let replaced = service_state(&mut client, "svc", "stopped").await;
+    assert_eq!(replaced["enabled"], false);
+    assert!(replaced["title"].is_null() && replaced["description"].is_null());
+    assert_eq!(replaced["appArgs"], json!([launches, "crash", healthy]));
+    assert!(!is_live(old_pid));
     assert!(!launches.exists());
     fs::write(&healthy, b"").unwrap();
     let mut other = Peer::at(&case.names().control).await;
-    tokio::join!(
-        client.ok("service.enable", service.clone()),
-        other.ok("service.enable", service.clone())
-    );
-    service_state(&mut client, "svc", "running").await;
-    assert_eq!(marker(&launches).len(), 1);
-    client
-        .ok(
-            "service.disable",
-            json!({"serviceId":"svc","mode":{"kind":"force"}}),
-        )
-        .await;
-    let stopped = service_state(&mut client, "svc", "stopped").await;
-    assert_eq!(stopped["consecutiveFailures"], 0);
+    const ACTIVE_CYCLES: usize = 3;
+    for round in 1..=ACTIVE_CYCLES {
+        tokio::join!(
+            client.ok("service.enable", service.clone()),
+            other.ok("service.enable", service.clone())
+        );
+        service_state(&mut client, "svc", "running").await;
+        let attempts = marker(&launches);
+        assert_eq!(attempts.len(), round);
+        let pid = attempts[round - 1]["pid"].as_u64().unwrap() as u32;
+        client
+            .ok(
+                "service.disable",
+                json!({"serviceId":"svc","mode":{"kind":"force"}}),
+            )
+            .await;
+        let stopped = service_state(&mut client, "svc", "stopped").await;
+        assert_eq!(stopped["consecutiveFailures"], 0);
+        assert!(stopped["runtime"].get("activeInstanceId").is_none());
+        assert!(!is_live(pid));
+    }
     daemon.stop().await;
 
     let mut daemon = case.spawn();
@@ -527,14 +549,24 @@ async fn ac07_service_failed_reset_and_disabled_restart() {
         service_state(&mut client, "svc", "stopped").await["enabled"],
         false
     );
-    assert_eq!(marker(&launches).len(), 1);
+    assert_eq!(marker(&launches).len(), ACTIVE_CYCLES);
     fs::remove_file(&healthy).unwrap();
     client.ok("service.enable", service.clone()).await;
     let failed = service_state(&mut client, "svc", "failed").await;
     assert_eq!(failed["consecutiveFailures"], 5);
     assert_eq!(failed["enabled"], true);
     assert!(failed["runtime"].get("activeInstanceId").is_none());
-    assert_eq!(marker(&launches).len(), 6);
+    let attempts = marker(&launches);
+    let crashes = &attempts[ACTIVE_CYCLES..];
+    assert_eq!(crashes.len(), 5);
+    for (pair, minimum_ms) in crashes.windows(2).zip([1_000, 2_000, 4_000, 8_000]) {
+        let at = |attempt: &Value| attempt["monotonicMs"].as_i64().unwrap();
+        let elapsed_ms = at(&pair[1]) - at(&pair[0]);
+        assert!(
+            elapsed_ms >= minimum_ms - 50,
+            "retry launched after {elapsed_ms} ms, expected at least {minimum_ms} ms (50 ms tolerance)"
+        );
+    }
     fs::write(&healthy, b"").unwrap();
     client.error("service.enable", service, -32061).await;
     client
@@ -547,14 +579,24 @@ async fn ac07_service_failed_reset_and_disabled_restart() {
         service_state(&mut client, "svc", "running").await["consecutiveFailures"],
         0
     );
-    assert_eq!(marker(&launches).len(), 7);
+    assert_eq!(marker(&launches).len(), ACTIVE_CYCLES + 6);
     daemon.stop().await;
 }
 
 #[tokio::test]
 async fn ac08_instance_handshake_relay_logs_and_disconnect() {
     let case = Case::new();
-    let mut daemon = case.spawn();
+    let mut daemon = case.spawn_with_stdio(Stdio::piped(), Stdio::piped());
+    let mut stderr = daemon.0.stderr.take().unwrap();
+    let mut stdout = daemon.0.stdout.take().unwrap();
+    let diagnostics = tokio::spawn(async move {
+        let mut err = Vec::new();
+        let mut out = Vec::new();
+        let (a, b) = tokio::join!(stderr.read_to_end(&mut err), stdout.read_to_end(&mut out));
+        a.unwrap();
+        b.unwrap();
+        [err, out]
+    });
     let mut client = case.ready(&mut daemon).await;
     let cid = fixture(&case, &mut client).await;
     install(&mut client, "fixture", &cid).await;
@@ -640,10 +682,45 @@ async fn ac08_instance_handshake_relay_logs_and_disconnect() {
     ));
 
     let witness = case.path("disconnect");
+    let probe = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = probe.local_addr().unwrap().port().to_string();
     let next = client
-        .ok("instance.start", launch("fixture", json!([witness])))
+        .ok(
+            "instance.start",
+            launch("fixture", json!([witness, "disconnect-probe", port])),
+        )
         .await["instance"]["instanceId"]
         .clone();
+    let ticket = timeout(IO, async {
+        let (stream, _) = probe.accept().await.unwrap();
+        let mut bytes = String::new();
+        stream.take(44).read_to_string(&mut bytes).await.unwrap();
+        bytes
+    })
+    .await
+    .expect("fixture did not complete its in-memory handoff");
+    assert_eq!(ticket.len(), 43, "invalid in-memory handoff length");
+    drop(probe);
+    let redacted = |bytes: &[u8]| {
+        assert!(
+            !bytes
+                .windows(ticket.len())
+                .any(|part| part == ticket.as_bytes()),
+            "bootstrap ticket leaked"
+        );
+    };
+    for entry in fs::read_dir(case.state.join("supervision")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            match fs::read(entry.path()) {
+                Ok(bytes) => redacted(&bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => panic!("read supervision for redaction check: {e}"),
+            }
+        }
+    }
     caller
         .ok(
             "instance.notify",
@@ -652,6 +729,27 @@ async fn ac08_instance_handshake_relay_logs_and_disconnect() {
         .await;
     let pid = marker(&witness)[0]["pid"].as_u64().unwrap() as u32;
     until("disconnected process", || !is_live(pid)).await;
+    let mut reconnect = Peer::at(&case.names().control).await;
+    let attempt = reconnect
+        .send("instance.hello", json!({"ticket":ticket}))
+        .await;
+    assert!(
+        reconnect.response(attempt).await["error"]["code"].as_i64() == Some(-32001),
+        "consumed bootstrap identity was not rejected after disconnect"
+    );
+    reconnect
+        .error("events.publish", json!({"name":"probe"}), -32001)
+        .await;
+    let request = caller
+        .send(
+            "instance.request",
+            json!({"instanceId":next,"method":"echo"}),
+        )
+        .await;
+    assert!(matches!(
+        caller.response(request).await["error"]["code"].as_i64(),
+        Some(-32050 | -32052)
+    ));
     for mode in ["invalid", "late", "missing"] {
         let path = case.path(mode);
         client
@@ -671,6 +769,9 @@ async fn ac08_instance_handshake_relay_logs_and_disconnect() {
         until("failed handshake process", || !is_live(pid)).await;
     }
     daemon.stop().await;
+    for bytes in timeout(IO, diagnostics).await.unwrap().unwrap() {
+        redacted(&bytes);
+    }
 }
 
 #[tokio::test]
@@ -750,6 +851,39 @@ async fn ac09_event_replay_application_broadcast_and_resync() {
     assert!(event.get("cursor").is_none());
     filtered.pending(|f| f["method"] == "events.notify").await;
     replay.pending(|f| f["method"] == "events.notify").await;
+    install(&mut client, "watermark", &cid).await;
+    let watermark = observer
+        .receive(|f| f["method"] == "events.notify" && f["params"]["event"]["appId"] == "watermark")
+        .await;
+    let mut after_broadcast = Peer::at(&case.names().control).await;
+    let subscription = after_broadcast
+        .ok("events.subscribe", authority(Some(cursor.clone())))
+        .await;
+    for expected in [&live["params"]["event"], &watermark["params"]["event"]] {
+        let next = after_broadcast
+            .receive(|f| f["method"] == "events.notify")
+            .await;
+        let event = &next["params"]["event"];
+        assert_eq!(event["subscriptionId"], subscription["subscriptionId"]);
+        for field in ["kind", "topic", "appId", "cursor"] {
+            assert_eq!(event[field], expected[field], "{field}");
+        }
+    }
+    client
+        .ok("app.uninstall", json!({"appId":"watermark"}))
+        .await;
+    let next = after_broadcast
+        .receive(|f| f["method"] == "events.notify")
+        .await;
+    let event = &next["params"]["event"];
+    assert_eq!(event["subscriptionId"], subscription["subscriptionId"]);
+    assert_eq!(event["kind"], "authority");
+    assert_eq!(event["topic"], "app");
+    assert_eq!(event["appId"], "watermark");
+    assert!(
+        event["cursor"].as_u64().unwrap()
+            > watermark["params"]["event"]["cursor"].as_u64().unwrap()
+    );
     daemon.stop().await;
     let mut daemon = case.spawn();
     let mut client = case.ready(&mut daemon).await;
@@ -860,9 +994,11 @@ mod faults {
             )
             .await;
         let old_tree = case.path("a-tree");
-        admin
+        let old_instance = admin
             .ok("instance.start", launch("a", json!([old_tree, "tree"])))
             .await;
+        #[cfg(windows)]
+        let _ = old_instance;
         let pids = tree(&old_tree);
         #[cfg(unix)]
         let _cleanup = Witness::new(&pids);
@@ -906,6 +1042,33 @@ mod faults {
 
         for phase in PHASES {
             case.pause(phase);
+        }
+        #[cfg(unix)]
+        {
+            let supervision = case.state.join("supervision");
+            let epoch = supervision.join("epoch.json");
+            let before = fs::read(&epoch).unwrap();
+            let record = supervision.join(format!(
+                "{}.json",
+                old_instance["instance"]["instanceId"].as_str().unwrap()
+            ));
+            let held = case.path("held-registration");
+            fs::rename(&record, &held).unwrap();
+            case.resume(PHASES[0]);
+            let mut denied = case.spawn();
+            unavailable(&case).await;
+            assert!(!denied.wait().await.success());
+            assert!(!case.gates.join(format!("{}.reached", PHASES[1])).exists());
+            unavailable(&case).await;
+            assert_eq!(fs::read(epoch).unwrap(), before);
+            assert!(pids.iter().copied().all(is_live));
+            assert_eq!(persisted(&case, &cid, &tid), (true, true, true, true));
+            for id in ["b1", "b2"] {
+                assert_eq!(marker(&case.path(id)).len(), 1);
+            }
+            assert!(marker(&case.path("c")).is_empty());
+            fs::rename(held, record).unwrap();
+            case.pause(PHASES[0]);
         }
         let mut daemon = case.spawn();
         for (index, phase) in PHASES[..3].iter().enumerate() {

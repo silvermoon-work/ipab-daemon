@@ -4,6 +4,7 @@ use crate::{read_record, write_record, EndpointNames};
 use ipab_core_instance::unix_process as processes;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
     io,
@@ -258,6 +259,7 @@ struct Epoch {
     version: u32,
     id: Uuid,
     open: bool,
+    instances: BTreeSet<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -288,21 +290,16 @@ impl Supervision {
         let _lock = lock(&dir.join("registration.lock"), true, false)?;
         let epoch_path = dir.join("epoch.json");
         if !fresh {
-            let mut old = epoch_at(&dir)?;
-            old.open = false;
-            write_record(&epoch_path, &old)?;
-            for (path, record) in records(&dir, old.id)? {
-                converge(&record)?;
-                fs::remove_file(path)?;
-            }
+            close_and_converge(&dir, epoch_at(&dir)?)?;
         }
         let epoch = Uuid::new_v4();
         write_record(
             &epoch_path,
             &Epoch {
-                version: 1,
+                version: 2,
                 id: epoch,
                 open: true,
+                instances: BTreeSet::new(),
             },
         )?;
         Ok(Self { dir, epoch })
@@ -314,42 +311,74 @@ impl Supervision {
 
     pub(crate) fn verify_shutdown(&self) -> io::Result<()> {
         let _lock = lock(&self.dir.join("registration.lock"), true, false)?;
-        write_record(
-            &self.dir.join("epoch.json"),
-            &Epoch {
-                version: 1,
-                id: self.epoch,
-                open: false,
-            },
-        )?;
-        for (path, record) in records(&self.dir, self.epoch)? {
-            converge(&record)?;
-            fs::remove_file(path)?;
-        }
-        Ok(())
+        close_and_converge(&self.dir, self.current_epoch()?)
     }
 
     pub(crate) fn prune(&self) -> io::Result<()> {
         let _lock = lock(&self.dir.join("registration.lock"), true, false)?;
-        for (path, record) in records(&self.dir, self.epoch)? {
+        let mut epoch = self.current_epoch()?;
+        let mut empty = Vec::new();
+        for (path, record) in records(&self.dir, &epoch)? {
             if !group_has_live_members(record.group)? {
-                fs::remove_file(path)?;
+                empty.push((path, record));
             }
         }
-        Ok(())
+        remove_empty(&self.dir, &mut epoch, empty)
     }
+
+    fn current_epoch(&self) -> io::Result<Epoch> {
+        let epoch = epoch_at(&self.dir)?;
+        if epoch.id != self.epoch {
+            return Err(io::Error::other("supervision epoch changed"));
+        }
+        Ok(epoch)
+    }
+}
+
+fn close_and_converge(dir: &Path, mut epoch: Epoch) -> io::Result<()> {
+    let records = records(dir, &epoch)?;
+    epoch.open = false;
+    write_record(&dir.join("epoch.json"), &epoch)?;
+    for (_, record) in &records {
+        converge(record)?;
+    }
+    remove_empty(dir, &mut epoch, records)
+}
+
+fn remove_empty(
+    dir: &Path,
+    epoch: &mut Epoch,
+    empty: Vec<(PathBuf, Registration)>,
+) -> io::Result<()> {
+    // Drop membership durably before unlinking, so a crash can leave only extra records.
+    let mut changed = false;
+    for (_, record) in &empty {
+        changed |= epoch.instances.remove(&record.instance);
+    }
+    if changed {
+        write_record(&dir.join("epoch.json"), epoch)?;
+    }
+    if !empty.is_empty() {
+        for (path, _) in empty {
+            fs::remove_file(path)?;
+        }
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn epoch_at(dir: &Path) -> io::Result<Epoch> {
     let epoch: Epoch = read_record(&dir.join("epoch.json"))?;
-    if epoch.version != 1 || epoch.id.is_nil() {
+    if epoch.version != 2 || epoch.id.is_nil() {
         return Err(io::Error::other("unsupported supervision epoch"));
     }
     Ok(epoch)
 }
 
-fn records(dir: &Path, epoch: Uuid) -> io::Result<Vec<(PathBuf, Registration)>> {
+fn records(dir: &Path, epoch: &Epoch) -> io::Result<Vec<(PathBuf, Registration)>> {
+    let mut found = BTreeSet::new();
     let mut records = Vec::new();
+    let mut temporary = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
@@ -367,21 +396,28 @@ fn records(dir: &Path, epoch: Uuid) -> io::Result<Vec<(PathBuf, Registration)>> 
                 .is_some_and(|id| Uuid::parse_str(id).is_ok())
         {
             check_file(&path)?;
-            fs::remove_file(path)?;
+            temporary.push(path);
             continue;
         }
         let record: Registration = read_record(&path)?;
-        if path.extension() != Some(OsStr::new("json"))
-            || Uuid::parse_str(stem) != Ok(record.instance)
-            || record.epoch != epoch
+        if path.file_name() != Some(OsStr::new(&format!("{}.json", record.instance)))
+            || record.epoch != epoch.id
             || record.group <= 1
             || Uuid::parse_str(&record.boot).is_err()
             || record.start == 0
         {
             return Err(io::Error::other("invalid process registration"));
         }
+        found.insert(record.instance);
         records.push((path, record));
     }
+    if !epoch.instances.is_subset(&found) {
+        return Err(io::Error::other("missing process registration"));
+    }
+    for path in temporary {
+        fs::remove_file(path)?;
+    }
+    // Extra records from an interrupted registration or removal still get checked for liveness.
     Ok(records)
 }
 
@@ -444,8 +480,8 @@ pub fn exec_registered(
     args: &[OsString],
 ) -> io::Error {
     let register = || -> io::Result<()> {
-        let _lock = lock(&dir.join("registration.lock"), false, false)?;
-        let current = epoch_at(dir)?;
+        let _lock = lock(&dir.join("registration.lock"), true, false)?;
+        let mut current = epoch_at(dir)?;
         if !current.open || current.id != epoch || !runtime.is_absolute() {
             return Err(io::Error::other("launch registration is closed or invalid"));
         }
@@ -455,9 +491,15 @@ pub fn exec_registered(
             .filter(|p| p.group == pid)
             .ok_or_else(|| io::Error::other("launcher is not its own process group leader"))?;
         let path = dir.join(format!("{instance}.json"));
-        if fs::symlink_metadata(&path).is_ok() {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(io::Error::other("duplicate instance registration")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if !current.instances.insert(instance) {
             return Err(io::Error::other("duplicate instance registration"));
         }
+        // The application cannot exec until its record and membership are both durable.
         write_record(
             &path,
             &Registration {
@@ -467,7 +509,8 @@ pub fn exec_registered(
                 boot: processes::boot_identity()?,
                 start: p.start,
             },
-        )
+        )?;
+        write_record(&dir.join("epoch.json"), &current)
     };
     match register() {
         Ok(()) => Command::new(runtime).args(args).exec(),
