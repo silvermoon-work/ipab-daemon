@@ -19,7 +19,8 @@
 | **L1 统一 JSON-RPC 2.0 API（第二阶段）** | [l1/api.md](./l1/api.md) | **已冻结（v6.1 Frozen，已通过 `gpt-6.3-astra` 终审）** | 7 命名空间（`system`/`fs`/`app`/`registry`/`service`/`instance`/`events`）34 正交调用方法 + 3 服务端方法、全裸流零 Base64、单一 `cursor`、零公开 `Principal` |
 | **L1 OpenRPC 1.3.2 机器契约** | [l1/openrpc.json](./l1/openrpc.json) | **已生成并校验（API v1.0.0）** | 符合 OpenRPC 1.3.2 行业标准的 JSON Schema 契约（34+3 方法、35 Schemas、31 Errors） |
 | **L1 离线交互式 HTML API 文档** | [l1/api-spec.html](./l1/api-spec.html) | **已生成（单文件离线版）** | 由 `openrpc.json` 驱动生成，零外部依赖，浏览器直接打开即可检索方法、展开 Schema 与复制 JSON-RPC 示例 |
-| 历史预留 `host/` · `trust/` | — | **已由 `l1/` 取代** | 原重型 PKI 双链 Trust 与 L2 协议（Web Host / Gateway）已按新分层取消或迁至 L2 |
+| **L2 `ipab gateway` 协议设计规范** | [l2/gateway-protocol.md](./l2/gateway-protocol.md) | **已冻结（v1.1 Frozen，已通过 `gpt-6.3-astra` 终审 Sign-off）** | 双 Listener（Local HTTP + Remote Owner CA mTLS）、私有 Bootstrap IPC、三类正交端点（L1 IPC 桥 / App 静态前端 / Streamable HTTP `/mcp`）、`ipab-policy` 白名单裁剪与 17 项验收矩阵 |
+| 历史预留 `host/` · `trust/` | — | **已由 `l1/` 与 `l2/` 取代** | 原重型 PKI 双链 Trust 已取消，L2 协议（Web Host / Gateway / MCP）已收口至 `l2/` |
 
 ---
 
@@ -54,4 +55,6 @@ docs/
 │   ├── api.md                   # 第二阶段：7 命名空间无连接极简 API 与裸流数据面规范（v6.1）
 │   ├── openrpc.json             # 标准 OpenRPC 1.3.2 机器可读契约（34+3 方法、35 Schemas、31 Errors）
 │   └── api-spec.html            # 单文件离线交互式中文 HTML API 文档（双击即可浏览）
+└── l2/                          # L2 接入层协议规范
+    └── gateway-protocol.md      # ipab gateway 协议设计规范（v1.1 Frozen，已通过 gpt-6.3-astra 终审）
 ```
