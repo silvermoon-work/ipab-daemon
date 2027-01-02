@@ -1644,6 +1644,11 @@ pub(crate) mod tests {
         assert!(!env::vars().any(|(_, value)| value.contains(ticket)));
         assert!(!env::args().any(|arg| arg.contains(ticket)));
         if mode.as_deref() == Ok("exit") {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(b"invalid: \xff\n").unwrap();
+            stdout.write_all(&[b'x'; LOG_LINE_BYTES - 1]).unwrap();
+            stdout.write_all("界tail\n".as_bytes()).unwrap();
+            stdout.flush().unwrap();
             io::stderr().write_all(b"fatal fixture detail\n").unwrap();
             std::process::exit(7);
         }
@@ -1663,15 +1668,7 @@ pub(crate) mod tests {
                 }
             });
         });
-        {
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(b"invalid: \xff\n").unwrap();
-            stdout.write_all(&[b'x'; LOG_LINE_BYTES - 1]).unwrap();
-            stdout
-                .write_all("界tail\nstdout finished\n".as_bytes())
-                .unwrap();
-            stdout.flush().unwrap();
-        }
+        io::stdout().write_all(b"stdout finished\n").unwrap();
         io::stderr().write_all(b"stderr finished\n").unwrap();
         let path = PathBuf::from(path);
         let pending = path.with_extension("writing");
@@ -2304,22 +2301,22 @@ pub(crate) mod tests {
             "the application queue must actually overflow"
         );
         assert_eq!(launches.load(Ordering::Relaxed), 1);
+        // The drained tail of either pipe may evict the other pipe's marker.
         let logs = until(|| {
             let logs = record.view(true).logs.unwrap();
-            (logs.iter().any(|line| line.text == "stdout finished")
-                && logs.iter().any(|line| line.text == "stderr finished"))
-            .then_some(logs)
+            logs.iter()
+                .any(|line| {
+                    matches!(
+                        (line.stream, line.text.as_str()),
+                        (LogStream::Stdout, "stdout finished")
+                            | (LogStream::Stderr, "stderr finished")
+                    )
+                })
+                .then_some(logs)
         })
         .await;
         assert!(logs.len() <= LOG_LINES);
         assert!(serde_json::to_vec(&logs).unwrap().len() <= LOG_JSON_BYTES);
-        assert!(logs
-            .iter()
-            .any(|l| l.stream == LogStream::Stderr && l.text == "stderr finished"));
-        assert!(logs.iter().any(|l| l.text == "invalid: �"));
-        assert!(logs
-            .iter()
-            .any(|l| l.text == "x".repeat(LOG_LINE_BYTES - 1)));
         assert!(!logs.iter().any(|l| l.text.contains(ticket)));
         host.close_connection(managed);
         assert!(matches!(
@@ -2358,10 +2355,23 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            matches!(early, Err(Error::Startup { kind: "spawnFailed", logs })
-                    if logs.iter().any(|l| l.stream == LogStream::Stderr && l.text == "fatal fixture detail"))
-        );
+        // The short failure output fits in the ring regardless of reader ordering.
+        let Err(Error::Startup {
+            kind: "spawnFailed",
+            logs,
+        }) = early
+        else {
+            panic!("expected startup failure with tail logs, got {early:?}");
+        };
+        assert!(logs
+            .iter()
+            .any(|l| l.stream == LogStream::Stderr && l.text == "fatal fixture detail"));
+        let truncated = "x".repeat(LOG_LINE_BYTES - 1);
+        for expected in ["invalid: \u{fffd}", truncated.as_str()] {
+            assert!(logs
+                .iter()
+                .any(|l| l.stream == LogStream::Stdout && l.text == expected));
+        }
         assert_eq!(launches.load(Ordering::Relaxed), 2);
         host.shutdown().await.unwrap();
     }
