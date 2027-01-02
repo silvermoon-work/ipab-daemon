@@ -126,7 +126,12 @@ pub fn group_has_live_members(group: i32) -> io::Result<bool> {
         if e.raw_os_error() == Some(libc::ESRCH) {
             return Ok(false);
         }
-        return Err(e);
+        // XNU skips zombies when signaling a group and reports EPERM if no member
+        // accepted the signal. Enumerate the group before distinguishing that case
+        // from a live member for which the caller lacks permission.
+        if !cfg!(target_os = "macos") || e.raw_os_error() != Some(libc::EPERM) {
+            return Err(e);
+        }
     }
     scan_group(group)
 }

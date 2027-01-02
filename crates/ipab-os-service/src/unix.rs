@@ -418,6 +418,12 @@ fn converge(record: &Registration) -> io::Result<()> {
                 // SAFETY: group is positive and its leader identity was checked above.
                 if unsafe { libc::killpg(record.group, signal) } != 0 {
                     let err = io::Error::last_os_error();
+                    if cfg!(target_os = "macos")
+                        && err.raw_os_error() == Some(libc::EPERM)
+                        && !group_has_live_members(record.group)?
+                    {
+                        return Ok(());
+                    }
                     if err.raw_os_error() != Some(libc::ESRCH) {
                         return Err(err);
                     }

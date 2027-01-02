@@ -20,6 +20,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install an owner-controlled Node executable for ipabd
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/ipabd-runtime"
+          install -m 700 "$(node -p process.execPath)" "$RUNNER_TEMP/ipabd-runtime/node"
+          echo "$RUNNER_TEMP/ipabd-runtime" >> "$GITHUB_PATH"
       - name: Install Rust 1.88.0
         run: |
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
@@ -28,7 +35,6 @@ jobs:
       - run: node --version
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
       - name: Run and verify the real-daemon E2E matrix
         shell: pwsh
         run: |
@@ -54,4 +60,5 @@ jobs:
             if (!($results -match "^test $test \.\.\. ok$")) { throw "E2E scenario did not execute: $test" }
           }
           if (!($results -match '0 failed; 0 ignored;')) { throw 'Unexpected E2E result counts' }
+      - run: cargo test --workspace
       - run: cargo build --release --bin ipabd

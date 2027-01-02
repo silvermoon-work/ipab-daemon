@@ -106,8 +106,10 @@ async fn resolve_node(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
         native_executable(&path)?
     } else {
         let path = env::var_os("PATH").ok_or_else(|| io::Error::other("PATH is unavailable"))?;
+        let cwd = env::current_dir()?.canonicalize()?;
         env::split_paths(&path)
             .filter(|dir| dir.is_absolute())
+            .filter(|dir| dir.canonicalize().is_ok_and(|dir| dir != cwd))
             .filter(|dir| trusted_path_dir(dir))
             .find_map(|dir| native_executable(&dir.join(NODE)).ok())
             .ok_or_else(|| {
