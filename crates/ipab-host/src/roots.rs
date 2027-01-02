@@ -369,7 +369,7 @@ impl Host {
     ) -> Result<CommitOutcome> {
         let host = self.clone();
         crate::blocking(move || {
-            host.write_sync(connection, root.into(), expected.as_ref(), &changes)
+            host.write_sync(connection, root.into(), expected.as_ref(), &changes, None)
         })
         .await
     }
@@ -383,9 +383,20 @@ impl Host {
         changes: Vec<Change>,
     ) -> Result<Snapshot<CommitOutcome>> {
         let (_, epoch) = self.0.events.sample()?;
-        let value = self.write(connection, root, expected, changes).await?;
+        let (cursor, receipt) = tokio::sync::oneshot::channel();
+        let host = self.clone();
+        let value = crate::blocking(move || {
+            host.write_sync(
+                connection,
+                root.into(),
+                expected.as_ref(),
+                &changes,
+                Some(crate::events::PublicationReceipt { epoch, cursor }),
+            )
+        })
+        .await?;
         let cursor = match value.event_token() {
-            Some(token) => self.0.events.root_cursor(root.into(), token, epoch).await?,
+            Some(_) => self.0.events.await_publication(epoch, receipt).await?,
             None => {
                 let (cursor, current_epoch) = self.0.events.sample()?;
                 if epoch != current_epoch {
@@ -403,6 +414,7 @@ impl Host {
         root: RootName,
         expected: Option<&Cid>,
         changes: &[Change],
+        receipt: Option<crate::events::PublicationReceipt>,
     ) -> Result<CommitOutcome> {
         if root == RootName::Applications {
             return Err(Error::Forbidden);
@@ -422,12 +434,12 @@ impl Host {
                 }
                 #[cfg(test)]
                 self.0.roots.write_test.with_both_gates.reach();
-                self.commit_root(root, expected, changes)
+                self.commit_root(root, expected, changes, receipt)
             }
             None => {
                 drop(gate);
                 let _root = self.0.roots.lock(root)?;
-                self.commit_root(root, expected, changes)
+                self.commit_root(root, expected, changes, receipt)
             }
         }
     }
@@ -437,12 +449,19 @@ impl Host {
         root: RootName,
         expected: Option<&Cid>,
         changes: &[Change],
+        receipt: Option<crate::events::PublicationReceipt>,
     ) -> Result<CommitOutcome> {
-        Ok(self.0.store.commit(CommitRequest {
+        let request = CommitRequest {
             root_id: self.0.roots.id(root),
             expected_head_cid: expected,
             changes,
-        })?)
+        };
+        Ok(match receipt {
+            Some(receipt) => self.0.store.commit_with_hook(request, |event| {
+                self.0.events.enqueue_root(event, Some(receipt))
+            })?,
+            None => self.0.store.commit(request)?,
+        })
     }
 
     pub async fn copy_from(
@@ -466,6 +485,7 @@ impl Host {
                     cid: captured.cid().clone(),
                     condition,
                 }],
+                None,
             )
         })
         .await
@@ -691,6 +711,60 @@ pub(crate) fn page_offset(query: &str, token: Option<&str>) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::instances::tests::{bounded, fixture_host, start_fixture};
+
+    #[tokio::test]
+    async fn root_write_receipts_survive_replay_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::HostConfig::new(dir.path().to_owned());
+        config.events.ring_capacity = 1;
+        let host = Host::recover(config, crate::ProcessRecovery::ConfirmedConverged)
+            .unwrap()
+            .activate("test".into(), Arc::new(|_| unreachable!()))
+            .unwrap();
+        let (start, epoch) = host.0.events.sample().unwrap();
+        let connection = host.open_connection().unwrap();
+        let mut receipts = Vec::new();
+        for path in ["/first", "/second"] {
+            let (cursor, receipt) = tokio::sync::oneshot::channel();
+            let outcome = host
+                .write_sync(
+                    connection,
+                    RootName::Local,
+                    None,
+                    &[Change::Mkdir {
+                        path: ContentPath::parse(path).unwrap(),
+                    }],
+                    Some(crate::events::PublicationReceipt { cursor, epoch }),
+                )
+                .unwrap();
+            assert!(outcome.changed());
+            receipts.push(receipt);
+        }
+        let second = bounded(
+            host.0
+                .events
+                .await_publication(epoch, receipts.pop().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, start + 2);
+        assert!(matches!(
+            host.0.events.subscribe(Some(start), None),
+            Err(Error::Resync)
+        ));
+        let first = bounded(
+            host.0
+                .events
+                .await_publication(epoch, receipts.pop().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, start + 1);
+        assert_eq!(host.cursor().unwrap(), second);
+        assert_eq!(host.0.events.sample().unwrap().1, epoch);
+        host.close_connection(connection);
+        host.shutdown().await.unwrap();
+    }
 
     fn queued_write(
         host: &Host,

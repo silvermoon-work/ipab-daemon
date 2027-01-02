@@ -152,6 +152,7 @@ impl Control<'_> {
         let host = &self.server.host;
         let observe = || host.observe_packet(self.owner).map_err(io::Error::other);
         let mut calls = JoinSet::<io::Result<()>>::new();
+        let mut relays = JoinSet::<io::Result<()>>::new();
         let mut bound = false;
         loop {
             let frame = codec::read(&mut read);
@@ -161,6 +162,9 @@ impl Control<'_> {
                     biased;
                     result = calls.join_next(), if !calls.is_empty() => {
                         result.expect("nonempty task set").map_err(io::Error::other)??;
+                    }
+                    result = relays.join_next(), if !relays.is_empty() => {
+                        result.expect("nonempty relay set").map_err(io::Error::other)??;
                     }
                     result = &mut frame => break result?,
                 }
@@ -242,39 +246,22 @@ impl Control<'_> {
                         enqueue(&tx, response).await?;
                         continue;
                     }
-                    if calls.len() >= CALLS_PER_CONNECTION {
-                        if matches!(method, Method::Request | Method::Notify) {
-                            let response = Response::new(
-                                Some(&id),
-                                Some(method),
-                                Err(Domain::Backpressure.into()),
-                            )?;
-                            tx.try_send(response).map_err(|_| {
-                                io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    "control writer saturated",
-                                )
-                            })?;
-                            continue;
-                        }
-                        // A bound peer must remain able to deliver replies to pending relays.
-                        if bound {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "bound control connection saturated",
-                            ));
-                        }
-                        calls
-                            .join_next()
-                            .await
-                            .expect("nonempty task set")
-                            .map_err(io::Error::other)??;
+                    // Relay waits must not consume ordinary-call slots or stop the reader.
+                    let (lane, exhausted) = if matches!(method, Method::Request | Method::Notify) {
+                        (&mut relays, Domain::Backpressure.into())
+                    } else {
+                        (&mut calls, Fault::OVERLOADED)
+                    };
+                    if lane.len() >= CALLS_PER_CONNECTION {
+                        enqueue(&tx, Response::new(Some(&id), Some(method), Err(exhausted))?)
+                            .await?;
+                        continue;
                     }
                     let owner = self.owner;
                     let server = self.server.clone();
                     let cancel = self.cancel.clone();
                     let tx = tx.clone();
-                    calls.spawn(async move {
+                    lane.spawn(async move {
                         let result = server.dispatch(owner, &cancel, &id, method, params).await;
                         let permit = tx.reserve().await.map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "control writer closed")

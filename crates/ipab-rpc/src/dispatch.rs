@@ -235,7 +235,10 @@ impl Server {
                 let query = wire::query(&p["query"])?;
                 let preferred = p["preferredAppId"].as_str().map(str::to_owned);
                 let snap = self
-                    .blocking(move || Ok(host.registry_resolve(&query, preferred.as_deref())?))
+                    .blocking(move || {
+                        host.registry_resolve(&query, preferred.as_deref())
+                            .map_err(config_app_fault)
+                    })
                     .await?;
                 let app = snap.value.app;
                 json!({
@@ -252,7 +255,9 @@ impl Server {
                     default_app_id: p["defaultAppId"].as_str().map(str::to_owned),
                     expected_rev,
                 };
-                let snap = self.blocking(move || Ok(host.registry_set(input)?)).await?;
+                let snap = self
+                    .blocking(move || host.registry_set(input).map_err(config_app_fault))
+                    .await?;
                 json!({"cursor":snap.cursor,"binding":snap.value})
             }
             ServiceGet | Enable | Disable => {
@@ -278,7 +283,9 @@ impl Server {
                     enabled: flag(&p["enabled"]),
                     expected_rev,
                 };
-                let snap = self.blocking(move || Ok(host.service_set(input)?)).await?;
+                let snap = self
+                    .blocking(move || host.service_set(input).map_err(config_app_fault))
+                    .await?;
                 json!({"cursor":snap.cursor,"service":snap.value})
             }
             ServiceDelete => json!({"cursor":host.service_delete(service_id().to_owned()).await?}),
@@ -294,7 +301,15 @@ impl Server {
                 };
                 let started = host
                     .instance_start(wire::launch(&p["launch"])?, options)
-                    .await?;
+                    .await
+                    .map_err(|error| match error {
+                        HostError::Stopped => HostError::Startup {
+                            kind: "launchRejected",
+                            logs: vec![],
+                        }
+                        .into(),
+                        other => Fault::from(other),
+                    })?;
                 json!({"instance":started.instance,"reused":started.reused,"cursor":started.cursor})
             }
             Stop => {
@@ -410,6 +425,13 @@ impl Server {
 fn relay_fault(error: HostError) -> Fault {
     match error {
         HostError::Uninstalling => Domain::Stopped.into(),
+        other => other.into(),
+    }
+}
+
+fn config_app_fault(error: HostError) -> Fault {
+    match error {
+        HostError::Uninstalling => Domain::AppNotInstalled.into(),
         other => other.into(),
     }
 }

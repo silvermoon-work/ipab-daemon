@@ -5,7 +5,7 @@ use crate::{
     RpcConfig, RpcServer, MAX_FRAME, MAX_RELAY_FRAME,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ipab_core_instance::CommandSpec;
+use ipab_core_instance::{CommandSpec, LaunchError};
 use ipab_host::{Host, HostConfig, ProcessRecovery};
 use serde_json::{json, Value};
 use std::{collections::HashSet, io::Read, path::Path, sync::Arc, time::Duration};
@@ -196,19 +196,23 @@ fn configured_host(
             "test-control".into(),
             Arc::new(move |_| {
                 let dir = boot.as_ref().expect("managed test runtime");
-                let file = dir.join(uuid::Uuid::new_v4().to_string());
-                Ok(CommandSpec {
-                    program: std::env::current_exe().unwrap(),
-                    args: vec![
-                        "--exact".into(),
-                        "tests::managed_child".into(),
-                        "--nocapture".into(),
-                    ],
-                    extra_env: [(CHILD_PATH.into(), file.to_str().unwrap().into())].into(),
-                })
+                Ok(child_command(dir))
             }),
         )
         .unwrap()
+}
+
+fn child_command(boot: &Path) -> CommandSpec {
+    let file = boot.join(uuid::Uuid::new_v4().to_string());
+    CommandSpec {
+        program: std::env::current_exe().unwrap(),
+        args: vec![
+            "--exact".into(),
+            "tests::managed_child".into(),
+            "--nocapture".into(),
+        ],
+        extra_env: [(CHILD_PATH.into(), file.to_str().unwrap().into())].into(),
+    }
 }
 
 #[test]
@@ -985,6 +989,11 @@ async fn verify_method_errors(peer: &mut Peer, c: &Contract, tid: &Value) {
     for (method, params, error) in [
         ("fs.stat", json!({"target":target}), "fs.notFound"),
         ("fs.list", json!({"target":target}), "fs.notFound"),
+        (
+            "fs.list",
+            json!({"target":{"kind":"root","root":"local","path":"/"},"pageCursor":"invalid"}),
+            "common.invalidPageCursor",
+        ),
         (
             "fs.write",
             json!({"root":"local","changes":[{"op":"delete","path":"/missing"}]}),
@@ -2167,6 +2176,12 @@ async fn verify_pending_isolation(
         &peer.read().await,
         "instance.relayTimeout",
     );
+    for method in ["instance.request", "instance.notify"] {
+        let response = peer
+            .call(method, json!({"instanceId":second,"method":"test.stopped"}))
+            .await;
+        c.error(method, &response, "instance.stopped");
+    }
     other.close().await;
 }
 
@@ -2176,38 +2191,54 @@ async fn verify_control_saturation(
     app: &mut Peer,
     instance: &Value,
 ) {
-    let mut saturated = Peer::connect(server);
     let params = json!({"instanceId":instance,"method":"test.saturated","timeoutMs":300000});
     let mut ids = Vec::new();
     for _ in 0..64 {
-        saturated.send("instance.request", params.clone()).await;
+        app.send("instance.request", params.clone()).await;
         ids.push(app.read().await["id"].clone());
     }
-    let rejected = saturated.call("instance.request", params).await;
-    c.error("instance.request", &rejected, "instance.backpressure");
-    saturated.send("system.info", json!({})).await;
-    let info_id = saturated.id;
-    assert!(
-        timeout(Duration::from_millis(20), saturated.io.fill_buf())
-            .await
-            .is_err(),
-        "ordinary calls wait for admission without emitting a domain error"
-    );
-    app.write(&json!({"jsonrpc":"2.0","id":ids[0],"result":null}))
-        .await;
-    let mut seen = HashSet::new();
-    for _ in 0..2 {
-        let response = saturated.read().await;
-        assert!(seen.insert(response["id"].as_u64().unwrap()));
-        if response["id"] == info_id {
-            assert!(response.get("error").is_none(), "{response}");
-            c.success("system.info", &json!({}), &response["result"]);
-        } else {
-            assert_eq!(response["id"], 1);
-            assert_eq!(response["result"], json!({"ok":true,"result":null}));
-        }
+    for (method, params) in [
+        ("instance.request", params.clone()),
+        (
+            "instance.notify",
+            json!({"instanceId":instance,"method":"test.saturated"}),
+        ),
+    ] {
+        c.error(
+            method,
+            &app.call(method, params).await,
+            "instance.backpressure",
+        );
     }
-    saturated.close().await;
+    app.ok(c, "system.info", json!({})).await;
+    for id in ids {
+        app.write(&json!({"jsonrpc":"2.0","id":id,"result":null}))
+            .await;
+        assert_eq!(app.read().await["result"], json!({"ok":true,"result":null}));
+    }
+    app.ok(c, "events.publish", json!({"name":"still-bound"}))
+        .await;
+
+    let mut saturated = Peer::connect(server);
+    for _ in 0..64 {
+        saturated.send("instance.request", params.clone()).await;
+        assert_eq!(app.read().await["method"], "instance.message");
+    }
+    saturated.send("system.info", json!({})).await;
+    saturated.io.shutdown().await.unwrap();
+    timeout(Duration::from_secs(2), saturated.task)
+        .await
+        .expect("source still waiting for relay")
+        .unwrap()
+        .unwrap();
+
+    let mut replacement = Peer::connect(server);
+    replacement.send("instance.request", params).await;
+    let sent = app.read().await;
+    app.write(&json!({"jsonrpc":"2.0","id":sent["id"],"result":"released"}))
+        .await;
+    assert_eq!(replacement.read().await["result"]["result"], "released");
+    replacement.close().await;
 }
 
 async fn verify_relay_budgets(c: &mut Contract, peer: &mut Peer, app: &mut Peer, instance: &Value) {
@@ -2768,6 +2799,234 @@ async fn authority_stalled_writer_times_out() {
     tokio::time::resume();
     writer.ok(&mut c, "system.info", json!({})).await;
     writer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn notify_reports_target_queue_backpressure_and_recovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let boot = temp.path().join("boot");
+    std::fs::create_dir(&boot).unwrap();
+    let host = host(&temp, Some(&boot));
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let mut c = Contract::new();
+    install_dispatch_fixture(&temp, &mut peer, &mut c, &["fixture"]).await;
+    let start = json!({"launch":{"kind":"app","appId":"fixture"},"idleTimeoutMs":0});
+    peer.send("instance.start", start.clone()).await;
+    let intro = next_boot(&boot).await;
+    let mut app = Peer::connect(&server);
+    let hello = app
+        .ok(&mut c, "instance.hello", json!({"ticket":intro["ticket"]}))
+        .await;
+    c.success("instance.start", &start, &peer.read().await["result"]);
+    let target = &hello["instance"]["instanceId"];
+    let params =
+        json!({"instanceId":target,"method":"test.large","params":"x".repeat(3 * 1024 * 1024)});
+    peer.ok(&mut c, "instance.notify", params.clone()).await;
+    let prefix = timeout(WAIT, app.io.read_u8()).await.unwrap().unwrap();
+    assert_eq!(prefix, b'{');
+    for _ in 0..2 {
+        peer.ok(&mut c, "instance.notify", params.clone()).await;
+    }
+    c.error(
+        "instance.notify",
+        &peer.call("instance.notify", params).await,
+        "instance.backpressure",
+    );
+    let mut first = vec![prefix];
+    timeout(WAIT, app.io.read_until(b'\n', &mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first).unwrap()["params"]["method"],
+        "test.large"
+    );
+    for _ in 0..2 {
+        assert_eq!(app.read().await["params"]["method"], "test.large");
+    }
+    peer.ok(
+        &mut c,
+        "instance.notify",
+        json!({"instanceId":target,"method":"test.recovered"}),
+    )
+    .await;
+    assert_eq!(app.read().await["params"]["method"], "test.recovered");
+    app.close().await;
+    peer.close().await;
+    server.shutdown().await;
+    host.shutdown().await.unwrap();
+}
+
+async fn install_dispatch_fixture(
+    temp: &TempDir,
+    peer: &mut Peer,
+    c: &mut Contract,
+    apps: &[&str],
+) -> (Value, Value) {
+    let folder = temp.path().join("dispatch-fixture");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(
+        folder.join(".bundle.yaml"),
+        b"entry: entry.txt\ntype: type.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join("entry.txt"), b"fixture").unwrap();
+    std::fs::write(folder.join("type.yaml"), b"contentType: text/plain").unwrap();
+    let receipt = peer
+        .ok(c, "fs.importPath", json!({"localPath":folder}))
+        .await;
+    let cid = &receipt["cid"];
+    let info = peer
+        .ok(c, "fs.stat", json!({"target":{"kind":"cid","cid":cid}}))
+        .await;
+    for app in apps {
+        peer.ok(c, "app.install", json!({"appId":app,"appCid":cid}))
+            .await;
+    }
+    (cid.clone(), info["details"]["bundle"]["tid"].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uninstall_intent_errors_keep_config_and_control_connection_alive() {
+    let temp = tempfile::tempdir().unwrap();
+    let (entered, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let (release, barrier) = std::sync::mpsc::channel();
+    let barrier = std::sync::Mutex::new(barrier);
+    let host = Host::recover(
+        HostConfig::new(temp.path().join("state")),
+        ProcessRecovery::ConfirmedConverged,
+    )
+    .unwrap()
+    .activate(
+        "test-control".into(),
+        Arc::new(move |ctx| {
+            if ctx.app_args == ["hold"] {
+                entered.send(()).unwrap();
+                barrier.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+            Err(LaunchError::Rejected("fixture".into()))
+        }),
+    )
+    .unwrap();
+    let server = RpcServer::new(host.clone(), RpcConfig::new("test-data".into())).unwrap();
+    let mut peer = Peer::connect(&server);
+    let mut starter = Peer::connect(&server);
+    let mut remover = Peer::connect(&server);
+    let mut c = Contract::new();
+    let (cid, tid) =
+        install_dispatch_fixture(&temp, &mut peer, &mut c, &["victim", "stable"]).await;
+    let registry = peer
+        .ok(
+            &mut c,
+            "registry.set",
+            json!({"artifactTid":tid,"appIds":["stable"]}),
+        )
+        .await;
+    let service = peer
+        .ok(
+            &mut c,
+            "service.set",
+            json!({"serviceId":"svc","appId":"stable"}),
+        )
+        .await;
+    let victim_service = peer
+        .ok(
+            &mut c,
+            "service.set",
+            json!({"serviceId":"victim-svc","appId":"victim"}),
+        )
+        .await;
+    starter
+        .send(
+            "instance.start",
+            json!({"launch":{"kind":"app","appId":"victim"},"appArgs":["hold"]}),
+        )
+        .await;
+    timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    remover
+        .send("app.uninstall", json!({"appId":"victim"}))
+        .await;
+    let install = json!({"appId":"victim","appCid":cid});
+    timeout(WAIT, async {
+        loop {
+            let response = peer.call("app.install", install.clone()).await;
+            if response["error"]["data"]["code"] == "app.uninstalling" {
+                c.error("app.install", &response, "app.uninstalling");
+                break;
+            }
+            c.error("app.install", &response, "app.alreadyInstalled");
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for (method, params, error) in [
+        (
+            "registry.set",
+            json!({"artifactTid":tid,"appIds":["victim"]}),
+            "app.notInstalled",
+        ),
+        (
+            "registry.resolve",
+            json!({"query":{"kind":"tid","artifactTid":tid},"preferredAppId":"victim"}),
+            "app.notInstalled",
+        ),
+        (
+            "service.set",
+            json!({"serviceId":"svc","appId":"victim"}),
+            "app.notInstalled",
+        ),
+        (
+            "instance.start",
+            json!({"launch":{"kind":"app","appId":"victim"}}),
+            "app.uninstalling",
+        ),
+        (
+            "service.enable",
+            json!({"serviceId":"victim-svc"}),
+            "app.uninstalling",
+        ),
+    ] {
+        c.check(&c.params(method), &params);
+        c.error(method, &peer.call(method, params).await, error);
+    }
+    assert_eq!(
+        peer.ok(&mut c, "registry.get", json!({"artifactTid":tid}))
+            .await["binding"],
+        registry["binding"]
+    );
+    assert_eq!(
+        peer.ok(&mut c, "service.get", json!({"serviceId":"svc"}))
+            .await["service"],
+        service["service"]
+    );
+    assert_eq!(
+        peer.ok(&mut c, "service.get", json!({"serviceId":"victim-svc"}))
+            .await["service"],
+        victim_service["service"]
+    );
+    peer.ok(&mut c, "system.info", json!({})).await;
+    release.send(()).unwrap();
+    let removed = remover.read().await;
+    c.success(
+        "app.uninstall",
+        &json!({"appId":"victim"}),
+        &removed["result"],
+    );
+    let revoked = starter.read().await;
+    c.error("instance.start", &revoked, "instance.startupFailed");
+    assert_eq!(
+        revoked["error"]["data"]["details"]["kind"],
+        "launchRejected"
+    );
+    starter.ok(&mut c, "system.info", json!({})).await;
+    peer.close().await;
+    starter.close().await;
+    remover.close().await;
     server.shutdown().await;
     host.shutdown().await.unwrap();
 }

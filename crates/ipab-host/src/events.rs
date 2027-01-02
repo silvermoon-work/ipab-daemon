@@ -14,7 +14,7 @@ use ipab_core_store::{EventToken, RootEvent, RootEventHook};
 use ipab_core_types::{Cid, InstanceId, RootId};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize, Serializer};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{Error, Result, RootName, Snapshot};
 
@@ -212,18 +212,17 @@ struct State {
     current: u64,
     floor: u64,
     epoch: u64,
-    ring: VecDeque<Published>,
-    root_tokens: [u64; 3],
+    ring: VecDeque<Arc<Event>>,
 }
 
 struct Ingress {
     event: Event,
-    token: Option<EventToken>,
+    receipt: Option<PublicationReceipt>,
 }
 
-struct Published {
-    event: Arc<Event>,
-    token: Option<EventToken>,
+pub(crate) struct PublicationReceipt {
+    pub epoch: u64,
+    pub cursor: oneshot::Sender<u64>,
 }
 
 impl State {
@@ -299,7 +298,6 @@ impl EventBus {
                 floor: baseline,
                 epoch: 0,
                 ring: VecDeque::with_capacity(config.ring_capacity),
-                root_tokens: [0; 3],
             }),
             changed: changes,
             worker: OnceLock::new(),
@@ -368,7 +366,10 @@ impl EventBus {
 
     /// A full queue invalidates continuity; mutation producers never await publication.
     pub fn emit(&self, event: Event) {
-        self.enqueue(Ingress { event, token: None });
+        self.enqueue(Ingress {
+            event,
+            receipt: None,
+        });
     }
 
     fn enqueue(&self, event: Ingress) {
@@ -403,30 +404,23 @@ impl EventBus {
         self.sample().map(|(cursor, _)| cursor)
     }
 
-    pub(crate) async fn root_cursor(
+    pub(crate) async fn await_publication(
         &self,
-        root: RootName,
-        token: EventToken,
         epoch: u64,
+        mut receipt: oneshot::Receiver<u64>,
     ) -> Result<u64> {
         let mut changed = self.shared.changed.subscribe();
         loop {
-            changed.borrow_and_update();
-            {
-                let state = self.shared.state.lock().map_err(|_| Error::Io)?;
-                if state.epoch != epoch || self.shared.fault() != epoch || token.0 == 0 {
-                    return Err(Error::Io);
-                }
-                if state.root_tokens[root as usize] >= token.0 {
-                    return state
-                        .ring
-                        .iter()
-                        .rposition(|entry| entry.token == Some(token))
-                        .map(|index| state.oldest() + index as u64)
-                        .ok_or(Error::Io);
-                }
+            if self.shared.fault() != epoch {
+                return Err(Error::Io);
             }
-            changed.changed().await.map_err(|_| Error::Io)?;
+            tokio::select! {
+                result = &mut receipt => {
+                    let cursor = result.map_err(|_| Error::Io)?;
+                    return (self.shared.fault() == epoch).then_some(cursor).ok_or(Error::Io);
+                }
+                result = changed.changed() => result.map_err(|_| Error::Io)?,
+            }
         }
     }
 
@@ -477,6 +471,16 @@ impl EventBus {
 
 impl RootEventHook for EventBus {
     fn on_root_event(&self, event: &RootEvent) -> EventToken {
+        self.enqueue_root(event, None)
+    }
+}
+
+impl EventBus {
+    pub(crate) fn enqueue_root(
+        &self,
+        event: &RootEvent,
+        receipt: Option<PublicationReceipt>,
+    ) -> EventToken {
         let Ok(previous) =
             self.shared
                 .token
@@ -506,7 +510,7 @@ impl RootEventHook for EventBus {
             if let Some(root) = root {
                 self.enqueue(Ingress {
                     event: Event::Fs { root },
-                    token: Some(EventToken(previous + 1)),
+                    receipt,
                 });
             }
         }
@@ -619,25 +623,24 @@ fn publish(
                 let Some(event) = shared.pop() else {
                     break;
                 };
-                batch.push(Published {
-                    event: Arc::new(event.event),
-                    token: event.token,
-                });
+                batch.push(event);
             }
             if !batch.is_empty() && shared.fault() == fault {
                 let Ok(mut state) = shared.state.lock() else {
                     return;
                 };
-                for event in batch.drain(..) {
-                    if let (Event::Fs { root }, Some(token)) = (&*event.event, event.token) {
-                        state.root_tokens[*root as usize] = token.0;
-                    }
+                for Ingress { event, receipt } in batch.drain(..) {
                     if state.ring.len() == config.ring_capacity {
                         state.ring.pop_front();
                     }
-                    state.ring.push_back(event);
+                    state.ring.push_back(Arc::new(event));
                     state.current += 1;
                     available -= 1;
+                    if let Some(receipt) = receipt {
+                        if receipt.epoch == fault && shared.fault() == fault {
+                            let _ = receipt.cursor.send(state.current);
+                        }
+                    }
                 }
                 drop(state);
                 shared.changed.send_replace(());
@@ -712,7 +715,7 @@ impl AuthoritySubscription {
                 return None;
             }
             let cursor = self.next;
-            let event = Arc::clone(&state.ring[(cursor - state.oldest()) as usize].event);
+            let event = Arc::clone(&state.ring[(cursor - state.oldest()) as usize]);
             drop(state);
             self.next += 1;
             if self
@@ -821,10 +824,10 @@ mod tests {
         let bus = EventBus::open(&dir.path().join("host.sqlite3"), EventConfig::default()).unwrap();
         let (cursor, epoch) = bus.sample().unwrap();
         let mut watcher = bus.subscribe(Some(cursor), None).unwrap();
+        let (_undelivered, receipt) = oneshot::channel();
         bus.mark_gap();
         assert!(matches!(
-            bus.root_cursor(RootName::Shared, EventToken(1), epoch)
-                .await,
+            bus.await_publication(epoch, receipt).await,
             Err(Error::Io)
         ));
         assert!(matches!(

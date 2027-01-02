@@ -76,6 +76,7 @@ impl Fault {
     pub(crate) const REQUEST: Self = Self::standard(-32600, "Invalid Request");
     pub(crate) const METHOD: Self = Self::standard(-32601, "Method not found");
     pub(crate) const PARAMS: Self = Self::standard(-32602, "Invalid params");
+    pub(crate) const OVERLOADED: Self = Self::standard(-32603, "Control connection busy");
 
     pub(crate) fn domain_code(&self) -> Option<&'static str> {
         self.data.as_ref().map(|data| data.code)
