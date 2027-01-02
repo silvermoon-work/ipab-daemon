@@ -127,6 +127,9 @@ impl ManagedTree {
 
     pub(crate) fn reap(&mut self) -> io::Result<Option<ExitReason>> {
         debug_assert!(self.killed);
+        if !self.exited()? || crate::unix_process::group_has_live_members(self.pgid)? {
+            return Ok(None);
+        }
         Ok(self.child.try_wait()?.map(|status| match status.code() {
             Some(code) => ExitReason::Code(code),
             None => ExitReason::Terminated {

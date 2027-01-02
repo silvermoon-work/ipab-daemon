@@ -160,6 +160,7 @@ pub(crate) fn recover(
     root: RootId,
     db: &mut Db,
     ready: bool,
+    #[cfg(feature = "test-checkpoints")] checkpoints: &crate::TestCheckpoints,
 ) -> Result<Apps> {
     let folder = store.capture(&root_target(root))?;
     if !ready && folder.raw_dir_links()?.next().transpose()?.is_none() {
@@ -201,6 +202,8 @@ pub(crate) fn recover(
             );
         }
     }
+    #[cfg(feature = "test-checkpoints")]
+    checkpoints.reach("before-recovery-delete")?;
     for intent in apps.intents.values().cloned().collect::<Vec<_>>() {
         if let Some(actual) = apps.installed.get(&intent.app_id) {
             if actual.app.generation < intent.generation
@@ -216,7 +219,11 @@ pub(crate) fn recover(
             }
         }
     }
+    #[cfg(feature = "test-checkpoints")]
+    checkpoints.reach("after-recovery-delete")?;
     let tx = db.transaction()?;
+    #[cfg(feature = "test-checkpoints")]
+    checkpoints.reach("before-recovery-clean")?;
     config::clean_orphans(&tx, &apps)?;
     tx.execute("DELETE FROM uninstalling", [])?;
     tx.execute("UPDATE root_init SET ready=1 WHERE singleton=1", [])?;
@@ -521,6 +528,11 @@ impl Host {
         let host = self.clone();
         self.own_task(async move {
             let result = async {
+                #[cfg(feature = "test-checkpoints")]
+                {
+                    let checks = host.0.checkpoints.clone();
+                    crate::blocking(move || checks.reach("before-uninstall-converge")).await?;
+                }
                 let killed = host.converge_instances(records).await?;
                 let worker = host.clone();
                 crate::blocking(move || worker.finish_uninstall(&intent, killed)).await

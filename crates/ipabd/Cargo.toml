@@ -1,0 +1,36 @@
+[package]
+name = "ipabd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ipab-core-instance = { path = "../ipab-core-instance" }
+ipab-os-service = { path = "../ipab-os-service" }
+ipab-host = { path = "../ipab-host" }
+ipab-rpc = { path = "../ipab-rpc" }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "process", "macros"] }
+uuid.workspace = true
+
+[features]
+test-checkpoints = ["ipab-host/test-checkpoints"]
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console",
+    "Win32_System_JobObjects", "Win32_System_Threading",
+] }
+
+[lints.rust]
+unsafe_code = "deny"

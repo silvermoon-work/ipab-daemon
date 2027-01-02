@@ -257,6 +257,15 @@ impl Host {
         match stop {
             StopRequest::Kill => {
                 let _kill = record.kill.lock().await;
+                #[cfg(feature = "test-checkpoints")]
+                {
+                    let checks = self.0.checkpoints.clone();
+                    if let Err(error) =
+                        crate::blocking(move || checks.reach("before-instance-kill")).await
+                    {
+                        eprintln!("ipab-host: test kill checkpoint failed: {error}");
+                    }
+                }
                 if !record.kill_accepted.load(Ordering::Acquire)
                     && record.l0_exit.get().is_none()
                     && self.0.manager.kill(record.id).await.is_ok()

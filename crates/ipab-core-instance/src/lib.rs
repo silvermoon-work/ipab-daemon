@@ -219,3 +219,5 @@ impl From<StartupError> for InstanceError {
         Self::Startup(error)
     }
 }
+#[cfg(unix)]
+pub mod unix_process;
