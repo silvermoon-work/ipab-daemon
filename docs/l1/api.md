@@ -473,4 +473,9 @@ type InstanceInfo = (
 2. **统一控制面 Socket 握手与断连回收**：
    - App 读取引导 JSON 后主动连接 `endpoint`（同一 `ipabd.sock` / Windows Named Pipe），首包调用 `instance.hello({ ticket })` 完成身份绑定与就绪上报（获取 `{ instance, cursor }`）；
    - 控制连接断开（Socket EOF）即表示宿主断连，**不支持原实例重连**——合作 App 监测到控制连接 EOF 时必须自行清理并退出，L1 同步触发兜底回收（Unix 硬崩溃仍保留启动收敛前置条件）。
-3. **零内置高阶包与应用协议**：L1 不定义任何 Version Chain、MCP `tools/list`、`ui://`、评论或临时写回目录协议；一切高阶语义均由 App SDK 与 L2 Client 在统一控制面 + 独立裸流数据面之上自由实现。
+3. **应用自描述标准约定（L1 透明转发，零服务端实现耦合）**：为防止不同 L2 / SDK 各自发明能力发现协议，所有受管 App 统一遵循以下标准常量与契约（L1 不解析、不缓存、不额外豁免 `3.5 MiB` 中继帧预算）：
+   - **发现方法名常量**：`APP_DISCOVER_METHOD = "rpc.discover"`（通过 `instance.request({ instanceId, method: "rpc.discover", params: {} })` 调用，返回标准 **OpenRPC 1.3.2** 文档）；
+   - **方法调用类型扩展键常量**：`APP_MESSAGE_TYPE_EXT = "x-messageType"`，取值为枚举 `"request" | "notification" | "both"`，在 OpenRPC `methods[]` 每项中声明该应用方法支持的调用方式；
+   - **事件声明扩展键常量**：`APP_EVENTS_EXT = "x-events"`，置于 OpenRPC 文档顶层，格式为 `{ "<eventName>": { "summary"?: string, "description"?: string, "payload"?: <JSONSchema> } }`，声明该实例可能通过 `events.publish` 发出的全部事件；
+   - **动态能力变更事件名常量**：`APP_CAPABILITIES_CHANGED_EVENT = "capabilitiesChanged"`，实例运行期动态增删方法或事件时通过 `events.publish({ name: "capabilitiesChanged" })` 通知订阅方重新调用 `rpc.discover`。
+4. **零内置高阶包与应用协议**：除上述标准自描述约定外，L1 不定义任何 Version Chain、MCP `tools/list`、`ui://`、评论或临时写回目录协议；一切高阶语义均由 App SDK 与 L2 Client 在统一控制面 + 独立裸流数据面之上自由实现。

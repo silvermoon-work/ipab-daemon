@@ -3908,5 +3908,19 @@
         }
       }
     }
+  },
+  "x-app-discovery": {
+    "discoverMethod": "rpc.discover",
+    "openrpcVersion": "1.3.2",
+    "messageTypeExtension": "x-messageType",
+    "messageTypes": [
+      "request",
+      "notification",
+      "both"
+    ],
+    "eventsExtension": "x-events",
+    "capabilitiesChangedEvent": "capabilitiesChanged",
+    "maxFrameBytes": 3670016,
+    "description": "App 自描述标准约定常量（经 instance.request 透明转发，L1 不解析不缓存）。"
   }
 }
