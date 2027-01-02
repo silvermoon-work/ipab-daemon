@@ -96,7 +96,19 @@ fn entry_args(context: &LaunchContext) -> io::Result<Vec<String>> {
             "entry needs .mjs or an approved Node shebang",
         ));
     }
-    let mut args = vec![path_text(entry)?];
+    let argument = path_text(entry)?;
+    #[cfg(windows)]
+    let argument = {
+        // Node 22 cannot resolve verbatim paths in its main-module loader.
+        let dos = argument.strip_prefix(r"\\?\").unwrap_or(&argument);
+        if Path::new(dos).canonicalize()? != entry {
+            return Err(io::Error::other(
+                "Node entry path changes under DOS normalization",
+            ));
+        }
+        dos.to_owned()
+    };
+    let mut args = vec![argument];
     args.extend(context.app_args.iter().cloned());
     Ok(args)
 }
