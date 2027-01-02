@@ -407,26 +407,60 @@ async fn service_config_exact_budget_survives_toggle_revision_growth_and_recover
     let host = start();
     let cid = make_bundle(&host).await;
     host.install_app("app".into(), cid).await.unwrap();
+    host.service_set(put("unit", "app", false, &[])).unwrap();
     host.db()
         .unwrap()
-        .execute("UPDATE config_rev SET rev=8", [])
+        .execute("UPDATE config_rev SET rev=7", [])
         .unwrap();
-    let mut input = put("unit", "app", true, &["quoted \" + unicode 界"]);
-    input.title = Some("".into());
-    let remaining = 48 * 1024 - encoded_size(&ServiceConfig::from(&input)).unwrap();
-    input.title = Some("a".repeat(remaining));
-    let mut too_big = input.clone();
-    too_big.title.as_mut().unwrap().push('b');
-    assert_eq!(host.service_set(too_big), Err(Error::Limit));
-    let exact = host.service_set(input).unwrap().value;
-    assert_eq!(exact.rev, 9);
-    assert!(exact.enabled);
+    let stored = || {
+        host.db()
+            .unwrap()
+            .query_row("SELECT record FROM services WHERE id='unit'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+    };
+    let public_bytes = |input: &ServicePut| {
+        serde_json::to_vec(&serde_json::json!({
+            "serviceId": input.service_id,
+            "title": input.title.as_deref().unwrap(),
+            "description": input.description.as_deref().unwrap(),
+            "appId": input.app_id,
+            "appArgs": input.app_args,
+            "enabled": input.enabled,
+        }))
+        .unwrap()
+        .len()
+    };
+    let mut exact = host.service_get("unit").unwrap().value;
+    for (enabled, rev) in [(false, 8), (true, 9)] {
+        let mut input = put("unit", "app", enabled, &["quoted \" + unicode 界"]);
+        input.expected_rev = Some(exact.rev);
+        input.title = Some(String::new());
+        input.description = Some("boundary config".into());
+        input.title = Some("a".repeat(49_152 - public_bytes(&input)));
+        assert_eq!(public_bytes(&input), 49_152);
+        let mut too_big = input.clone();
+        too_big.title.as_mut().unwrap().push('b');
+        assert_eq!(public_bytes(&too_big), 49_153);
+        let before = stored();
+        let epoch = host.gate().unwrap().services.next_epoch;
+        assert_eq!(host.service_set(too_big), Err(Error::Limit));
+        assert_eq!(stored(), before);
+        assert_eq!(host.service_get("unit").unwrap().value, exact);
+        assert_eq!(host.gate().unwrap().services.next_epoch, epoch);
+        exact = host.service_set(input).unwrap().value;
+        assert_eq!(exact.rev, rev);
+        assert_eq!(exact.enabled, enabled);
+    }
+    assert!(host.gate().unwrap().services.slots["unit"].timer.is_some());
     let disabled = host.service_disable("unit", StopMode::Force).unwrap().value;
     assert_eq!(disabled.rev, 10);
     assert!(!disabled.enabled);
     {
         let mut gate = host.gate().unwrap();
         assert!(gate.services.slots["unit"].active.is_none());
+        assert!(gate.services.slots["unit"].timer.is_none());
         let oversized = format!("{}界", "\"".repeat(1023));
         host.finish_service_run(
             &mut gate,

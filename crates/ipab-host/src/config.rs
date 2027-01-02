@@ -356,11 +356,9 @@ struct Service {
 const SERVICE_CONFIG_BYTES: usize = 48 * 1024;
 const SERVICE_REASON_BYTES: usize = 2 * 1024;
 
-// The 48 KiB configuration budget applies to the normalized user configuration,
-// not the control switch, the CAS precondition or host-assigned metadata. The
-// latter fits into the remaining 16 KiB of the full view: a bounded exit reason
-// plus fixed field names, one UUID, booleans and bounded integers (< 1 KiB).
-// This leaves boundary PUTs stoppable without truncating their configuration.
+// Measure the normalized PUT, not its CAS precondition or host-assigned fields.
+// Switch operations do not reapply the PUT limit: changing true to false can
+// add one byte, which fits alongside the bounded runtime fields in the view.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceConfig<'a> {
@@ -371,6 +369,7 @@ struct ServiceConfig<'a> {
     description: Option<&'a str>,
     app_id: &'a str,
     app_args: &'a [String],
+    enabled: bool,
 }
 
 impl<'a> From<&'a ServicePut> for ServiceConfig<'a> {
@@ -381,6 +380,7 @@ impl<'a> From<&'a ServicePut> for ServiceConfig<'a> {
             description: put.description.as_deref(),
             app_id: &put.app_id,
             app_args: &put.app_args,
+            enabled: put.enabled,
         }
     }
 }
