@@ -101,7 +101,7 @@ fn entry_args(context: &LaunchContext) -> io::Result<Vec<String>> {
     let argument = {
         // Node 22 cannot resolve verbatim paths in its main-module loader.
         let dos = argument.strip_prefix(r"\\?\").unwrap_or(&argument);
-        if Path::new(dos).canonicalize()? != entry {
+        if Path::new(dos).canonicalize()? != *entry {
             return Err(io::Error::other(
                 "Node entry path changes under DOS normalization",
             ));
